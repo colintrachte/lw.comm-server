@@ -1,13 +1,13 @@
 FROM node:20
 
-ADD config.js grblStrings.js firmwareFeatures.js LICENSE lw.comm-server.service package.json README.md server.js version.txt /laserweb/
-ADD app /laserweb/app/
+WORKDIR /laserweb
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
-RUN cd /laserweb && npm install
+COPY *.js LICENSE lw.comm-server.service README.md version.txt conf.env ./
+COPY app ./app
+COPY --chmod=755 docker_entrypoint.sh /
 
 EXPOSE 8000
-
-ADD docker_entrypoint.sh /
-
 ENTRYPOINT ["/docker_entrypoint.sh"]
 CMD []

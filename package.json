@@ -31,7 +31,7 @@
   "scripts": {
     "start": "node server.js",
     "test": "node --test",
-    "update_frontend": "git rm app/ -r -f && cp ../LaserWeb4/dist/. app/ -r -u && git add app/"
+    "update_frontend": "node helper_scripts/update-frontend.js"
   },
   "keywords": [
     "laserweb",

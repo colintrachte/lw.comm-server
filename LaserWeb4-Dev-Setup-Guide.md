@@ -7,16 +7,15 @@ A practical guide to forking, building, and running LaserWeb4 from source on Win
 ## Prerequisites
 
 - **Git** installed
-- **Node.js v18 LTS** — this is the sweet spot. v24 is too new for native modules (serialport, node-hid). Use [nvm-windows](https://github.com/coreybutler/nvm-windows) to manage versions.
+- **Node.js and npm** matching each repository's declared requirements. This server requires Node.js 20+ and npm 10+. Check the frontend's own requirements separately. A version manager such as [nvm-windows](https://github.com/coreybutler/nvm-windows) can switch between environments.
 - **Visual Studio 2022** with the **"Desktop development with C++"** workload installed (required for native module compilation)
 - A GitHub account with forks of both repos
 
-### Set Node version with nvm
+### Check the active tools
 
 ```bash
-nvm install 18.20.0
-nvm use 18.20.0
-node --version    # should show v18.x
+node --version
+npm --version
 ```
 
 ---
@@ -82,9 +81,9 @@ If you see errors about `lw.machines` or `lw.materials` not found, re-run the su
 
 ## Repo 2: lw.comm-server (Backend)
 
-**GitHub:** https://github.com/LaserWeb/lw.comm-server
+**GitHub:** https://github.com/colintrachte/lw.comm-server
 
-Fork this repo on GitHub, then clone your fork alongside LaserWeb4 (same parent folder):
+Clone your fork. Using a common parent with LaserWeb4 makes the example relative path below convenient. You can also use an absolute UI path.
 
 ```bash
 cd ..   # back to your Git root folder
@@ -95,7 +94,7 @@ cd lw.comm-server
 Your folder structure should look like this:
 
 ```
-D:\Git\
+your-workspace/
   ├── LaserWeb4\
   └── lw.comm-server\
 ```
@@ -103,32 +102,15 @@ D:\Git\
 ### Install dependencies
 
 ```bash
-npm install
+npm ci
+npm test
 ```
-
-You will see deprecation warnings — these are expected and harmless. As long as you don't see `npm error` the install succeeded.
 
 If you see a `node-gyp` error about Visual Studio, make sure the **"Desktop development with C++"** workload is installed in VS2022 (open Visual Studio Installer → Modify → check that workload).
 
 ### Point the server at your frontend fork
 
-By default the server serves the pre-built frontend from its own `app/` folder. To serve your fork's `dist/` output instead, edit `config.js`:
-
-```js
-// Change this line:
-config.uipath = path.join(__dirname, '/app')
-
-// To this:
-config.uipath = path.join(__dirname, '../LaserWeb4/dist')
-```
-
-Or better — keep `config.js` clean and use a `.env` file. First add the env variable support to `config.js`:
-
-```js
-config.uipath = process.env.UI_PATH || path.join(__dirname, '/app')
-```
-
-Then create a `.env` file in the `lw.comm-server` root (you can use the included `create_env.bat` as a starting point):
+The server serves its bundled `app/` folder by default. It already supports `UI_PATH`. Create a `.env` beside `config.js` using `conf.env` or the included `create_env.bat`. The batch file leaves existing files unchanged. Edit your settings to match the frontend build location.
 
 ```env
 UI_PATH=../LaserWeb4/dist
@@ -154,7 +136,8 @@ The server starts and prints the URL to connect to — open that in your browser
 
 | Command | What it does |
 |---|---|
-| `npm install` | Install all dependencies |
+| `npm ci` | Install locked dependencies |
+| `npm test` | Run simulated regression tests |
 | `create_env.bat` | Create a starter `.env` config file |
 | `node server.js` | Start the comm server |
 | `npm start` | Same as above (npm alias) |
@@ -191,7 +174,7 @@ Once both repos are set up, your day-to-day loop is:
 Use `--legacy-peer-deps`. The project has a babel-loader/webpack version mismatch that requires this flag.
 
 **`npm install` fails on `node-hid` or `node-gyp`**
-You're probably on the wrong Node version. Switch to Node 18 with nvm. Also make sure VS2022 has the C++ workload installed.
+Check the affected repository's runtime requirements and select a compatible Node installation. Also make sure VS2022 has the C++ workload installed.
 
 **Build errors: `Can't resolve '../data/lw.machines/machines'`**
 The git submodules haven't been initialized. Run:

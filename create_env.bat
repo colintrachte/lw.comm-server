@@ -1,11 +1,7 @@
 @echo off
 title LaserWeb .env file creator
-echo Checking if .env file already exists...
-if not exist ".env" (
-    echo File doesn't exist: creating .env file and adding RESET_ON_CONNECT=1
-    echo RESET_ON_CONNECT=1 > .env
-) else (
-    echo File exists: adding RESET_ON_CONNECT=1
-    echo RESET_ON_CONNECT=1 >> .env
+if exist "%~dp0.env" (
+    echo Existing .env left unchanged.
+    exit /b 0
 )
-pause
+copy /-Y "%~dp0conf.env" "%~dp0.env"

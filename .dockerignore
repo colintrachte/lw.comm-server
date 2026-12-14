@@ -1,3 +1,14 @@
-.git
-dist
-node_modules
+*
+!*.js
+!package.json
+!package-lock.json
+!LICENSE
+!lw.comm-server.service
+!README.md
+!version.txt
+!conf.env
+!docker_entrypoint.sh
+!app/
+!app/**
+app/**/.env
+app/**/lw.settings.json

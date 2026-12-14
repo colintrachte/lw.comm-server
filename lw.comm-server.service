@@ -2,15 +2,18 @@
 Description=LaserWeb4 server
 
 [Service]
-ExecStart=/usr/bin/node /home/pi/lw.comm-server/server.js
-Restart=always
-RestartSec=10                       # Restart service after 10 seconds if node service crashes
-StandardOutput=syslog               # Output to syslog
-StandardError=syslog                # Output to syslog
-SyslogIdentifier=lw.comm-server
-WorkingDirectory=/home/pi/lw.comm-server
-User=pi
+# Replace the example account and working directory with your installation.
+User=laserweb
 #Group=<alternate group>
+WorkingDirectory=/opt/lw.comm-server
+ExecStart=node server.js
+Restart=always
+# Restart service after 10 seconds if node service crashes
+RestartSec=10
+# Output to the system journal
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lw.comm-server
 Environment=NODE_ENV=production WEB_PORT=8000
 
 [Install]

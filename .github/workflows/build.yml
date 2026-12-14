@@ -1,11 +1,10 @@
 name: Build and Release
 
 on:
+  pull_request:
   push:
     branches:
       - master
-    tags-ignore:
-      - 'v*'
   workflow_dispatch:
     inputs:
       force_bump:
@@ -19,13 +18,28 @@ concurrency:
   cancel-in-progress: true
 
 # ─────────────────────────────────────────────
-# JOB 1: Determine the next semantic version
+# JOB 1: Test before determining the next semantic version
 # ─────────────────────────────────────────────
 jobs:
-  version:
+  test:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: package.json
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  version:
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.calc.outputs.tag }}
       version: ${{ steps.calc.outputs.version }}
@@ -37,10 +51,10 @@ jobs:
       - name: Get latest tag
         id: base
         run: |
-          tag=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
+          tag=$(git tag --merged HEAD --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
           echo "tag=$tag" >> $GITHUB_OUTPUT
           # Collect commit messages since last tag for analysis
-          git log "$tag..HEAD" --pretty=format:"%s" > commits.txt || true
+          git log "${tag:+$tag..}HEAD" --pretty=format:"%s" > commits.txt
           echo "Commits since $tag:"
           cat commits.txt
 
@@ -69,7 +83,7 @@ jobs:
       - name: Calculate next version
         id: calc
         run: |
-          raw="${{ steps.base.outputs.tag }}"
+          raw="${{ steps.base.outputs.tag || 'v0.0.0' }}"
           raw="${raw#v}"   # strip leading 'v'
           IFS='.' read -r major minor patch <<< "$raw"
 
@@ -79,18 +93,14 @@ jobs:
             *)     patch=$((patch+1)) ;;
           esac
 
-          version="$major.$minor.$patch"
+          # Historical fork tags can lag the package. Never stamp a release
+          # with a lower server version than the source bundle advertises.
+          package=$(node -p "require('./package.json').version")
+          version=$(printf '%s\n' "$major.$minor.$patch" "$package" | sort -V | tail -1)
           tag="v$version"
           echo "Next version: $tag"
           echo "tag=$tag"     >> $GITHUB_OUTPUT
           echo "version=$version" >> $GITHUB_OUTPUT
-
-      - name: Push version tag
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "${{ steps.calc.outputs.tag }}"
-          git push origin "${{ steps.calc.outputs.tag }}"
 
   # ─────────────────────────────────────────────
   # JOB 2: Build portable server packages
@@ -107,27 +117,21 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux
-            archive_cmd: tar -czf
-            ext: tar.gz
           - os: windows-latest
             platform: windows
-            archive_cmd: 7z a -tzip
-            ext: zip
           - os: macos-latest
             platform: macos
-            archive_cmd: zip -r
-            ext: zip
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.version.outputs.tag }}   # build the exact tagged commit
+          ref: ${{ github.sha }}   # build the exact tested commit
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version-file: package.json
           cache: 'npm'
 
       - name: Install dependencies
@@ -135,7 +139,12 @@ jobs:
 
       - name: Stamp version into package.json
         # Use the bare version number (no 'v' prefix) for npm
-        run: npm version ${{ needs.version.outputs.version }} --no-git-tag-version --allow-same-version
+        run: |
+          npm version ${{ needs.version.outputs.version }} --no-git-tag-version --allow-same-version
+          node -e "require('node:fs').writeFileSync('version.txt', require('./config').serverVersion.replaceAll('.', ''))"
+
+      - name: Verify server imports on the target platform
+        run: node -e "require('./server'); require('serialport'); require('node-hid'); require('socket.io'); require('ws');"
 
       # ── Linux ──────────────────────────────────
       - name: Package (Linux)
@@ -145,6 +154,7 @@ jobs:
           tar -czf dist/lw.comm-server-${{ needs.version.outputs.tag }}-linux.tar.gz \
             --exclude='.git' \
             --exclude='dist' \
+            --exclude='server-linux' \
             --exclude='node_modules/.cache' \
             .
 
@@ -155,7 +165,7 @@ jobs:
           mkdir -p dist
           zip -r dist/lw.comm-server-${{ needs.version.outputs.tag }}-macos.zip \
             . \
-            -x '*.git*' 'dist/*' 'node_modules/.cache/*'
+            -x '*.git*' 'dist/*' 'server-linux' 'node_modules/.cache/*'
 
       # ── Windows ────────────────────────────────
       - name: Package (Windows)
@@ -163,8 +173,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
-          # Exclude .git and dist folder from the archive
-          $exclude = @('.git', 'dist')
+          # Exclude .git, the dist folder and the historical Linux binary.
+          $exclude = @('.git', 'dist', 'server-linux')
           $files = Get-ChildItem -Force | Where-Object { $_.Name -notin $exclude }
           Compress-Archive -Path $files -DestinationPath "dist\lw.comm-server-${{ needs.version.outputs.tag }}-windows.zip"
 
@@ -187,13 +197,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.version.outputs.tag }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+
+      # Publish a tag only after all platform packages have been built.
+      - name: Push version tag
+        run: |
+          git tag "${{ needs.version.outputs.tag }}" "$GITHUB_SHA"
+          git push origin "${{ needs.version.outputs.tag }}"
 
       - name: Generate changelog
         id: changelog
@@ -251,12 +267,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.version.outputs.tag }}
+          ref: ${{ github.sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version-file: package.json
           cache: 'npm'
 
       - name: Install Rust toolchain
