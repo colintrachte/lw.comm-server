@@ -50,3 +50,4 @@ dist
 ##################
 .env
 lw.settings.json
+lw.settings.json.*.tmp

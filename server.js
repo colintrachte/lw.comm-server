@@ -37,7 +37,7 @@ const util = require('util');
 const chalk = require('chalk');
 const axios = require('axios'); // proxy for remote webcams
 const firmwareFeatures = require('./firmwareFeatures.js');
-const settings = require('./settings');
+const { createSettings } = require('./settings');
 
 exports.LWCommServer = function (config, {
     SerialPort = require('serialport').SerialPort,
@@ -48,6 +48,8 @@ exports.LWCommServer = function (config, {
     exec = require('node:child_process').exec, // Support for running OS commands before and after jobs
 } = {}) {
 
+
+const settings = createSettings(config.dataDir);
 
 //var EventEmitter = require('events').EventEmitter;
 //var qs = require('querystring');
@@ -122,7 +124,8 @@ var jsonParseErrorLog = makeThrottledLog(5000);
 // Init webserver
 var serveUI = serveStatic(config.uipath || path.join(__dirname, '/app'), { index: ['index.html'] });
 var app = http.createServer(function (req, res) {
-    const webcamUrl = new URLSearchParams(req.url.split('?').slice(1).join('?')).get('url');
+    const query = req.url.indexOf('?');
+    const webcamUrl = query < 0 ? null : new URLSearchParams(req.url.slice(query + 1)).get('url');
     if (webcamUrl) {
         // proxy for remote webcams (axios replaces deprecated 'request')
         axios({
@@ -1593,27 +1596,20 @@ function resetMachine() {
     }
 }
 
-function isElectron() {
-    if (typeof window !== 'undefined' && window.process && window.process.type === 'renderer') {
-        return true;
-    }
-    if (typeof process !== 'undefined' && process.versions && !!process.versions.electron) {
-        return true;
-    }
-    return false;
-}
-
 function writeLog(line, verb) {
     if (verb<=config.verboseLevel) {
         console.log(line);
     }
     if (config.logLevel>0 && verb<=config.logLevel) {
         if (!logFile) {
-            if (isElectron() && os.platform == 'darwin') {
-                //io.sockets.emit('data', 'Running on Darwin (macOS)');
-                logFile = fs.createWriteStream(path.join(electronApp.getPath('userData'),'logfile.txt'));
-            } else {
-                logFile = fs.createWriteStream('./logfile.txt');
+            // macOS Electron hosts can pass their userData directory as dataDir.
+            const directory = config.dataDir || __dirname;
+            try {
+                fs.mkdirSync(directory, { recursive: true });
+                logFile = fs.createWriteStream(path.join(directory, 'logfile.txt'));
+            } catch (err) {
+                console.error('Cannot create log directory:', err.message);
+                return;
             }
             logFile.on('error', function(e) { console.error(e); });
         }
