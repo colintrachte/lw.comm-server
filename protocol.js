@@ -81,7 +81,7 @@ module.exports = function createProtocol({
   function publish(event, point) {
     if (event === 'wPos') Object.assign(position, point);
     emit(event, point);
-    mpg[event](point);
+    mpg[event]?.(point);
   }
 
   function coordinates(values) {
@@ -183,7 +183,7 @@ module.exports = function createProtocol({
         Object.assign(position, point);
         // ESP8266 TinyG clients expect a comma-separated position.
         emit('wPos', type === 'esp8266' ? axes.map(axis => position[axis]).join(',') : { ...position });
-        mpg.wPos(position);
+        mpg.wPos?.(position);
       }
       if (body.sr.stat != null) {
         // Initializing, ready, shutdown, stop, end, run, hold, probe cycle, cycling, homing.

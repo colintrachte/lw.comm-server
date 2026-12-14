@@ -33,7 +33,6 @@ const fs = require('fs');
 const path = require('path');
 const serveStatic = require('serve-static');
 const finalhandler = require('finalhandler');
-const url = require('url');
 const util = require('util');
 const chalk = require('chalk');
 const axios = require('axios'); // proxy for remote webcams
@@ -123,30 +122,28 @@ var jsonParseErrorLog = makeThrottledLog(5000);
 // Init webserver
 var serveUI = serveStatic(config.uipath || path.join(__dirname, '/app'), { index: ['index.html'] });
 var app = http.createServer(function (req, res) {
-    var queryData = url.parse(req.url, true).query;
-    if (queryData.url) {
-        if (queryData.url !== '') {
-            // proxy for remote webcams (axios replaces deprecated 'request')
-            axios({
-                method: 'get',
-                url: queryData.url,
-                responseType: 'stream',
-                timeout: 10000
-            }).then(function (axiosRes) {
-                if (axiosRes.headers['content-type']) {
-                    res.setHeader('Content-Type', axiosRes.headers['content-type']);
-                }
-                axiosRes.data.pipe(res);
-                axiosRes.data.on('error', function (e) {
-                    webcamStreamErrorLog(chalk.red('ERROR: ') + chalk.yellow('Remote Webcam Proxy stream error "' + queryData.url + '": ' + e.message), 1);
-                    if (!res.headersSent) res.end();
-                });
-            }).catch(function (e) {
-                writeLog(chalk.red('ERROR: ') + chalk.yellow('Remote Webcam Proxy error "' + queryData.url + '": ' + (e.message || 'bad upstream URL')), 1);
-                if (!res.headersSent) res.writeHead(502);
-                res.end('Webcam proxy error: ' + (e.message || 'bad upstream URL'));
+    const webcamUrl = new URLSearchParams(req.url.split('?').slice(1).join('?')).get('url');
+    if (webcamUrl) {
+        // proxy for remote webcams (axios replaces deprecated 'request')
+        axios({
+            method: 'get',
+            url: webcamUrl,
+            responseType: 'stream',
+            timeout: 10000
+        }).then(function (axiosRes) {
+            if (axiosRes.headers['content-type']) {
+                res.setHeader('Content-Type', axiosRes.headers['content-type']);
+            }
+            axiosRes.data.pipe(res);
+            axiosRes.data.on('error', function (e) {
+                webcamStreamErrorLog(chalk.red('ERROR: ') + chalk.yellow('Remote Webcam Proxy stream error "' + webcamUrl + '": ' + e.message), 1);
+                if (!res.headersSent) res.end();
             });
-        }
+        }).catch(function (e) {
+            writeLog(chalk.red('ERROR: ') + chalk.yellow('Remote Webcam Proxy error "' + webcamUrl + '": ' + (e.message || 'bad upstream URL')), 1);
+            if (!res.headersSent) res.writeHead(502);
+            res.end('Webcam proxy error: ' + (e.message || 'bad upstream URL'));
+        });
     } else {
         serveUI(req, res, finalhandler(req, res, {
             onerror: function (err) {
@@ -179,57 +176,7 @@ var io = websockets(app, {
 });
 
 
-// MPG communication
-const HID = require("node-hid");
-var vendorId = 4302;    // for MPG: XHC HB04-L (0x10CE)
-var productId = 60272;  // for MPG: XHC HB04-L (0xEB70)
-var mpgType = config.mpgType;
-var mpgRead, mpgWrite;
-var macro = [];
-if (mpgType != 0){
-    switch(mpgType){
-    case 'HB03':
-    case 'HB04':
-        var devices = HID.devices();
-        devices.forEach(function(device) {
-            if (device.vendorId == vendorId && device.productId == productId){
-                if (!mpgRead) {
-                    mpgRead = new HID.HID(device.path);
-                    writeLog(chalk.cyan('MPG: HID read device opened: ' + device.path), 1);
-                } else {
-                    mpgWrite = new HID.HID(device.path);
-                    writeLog(chalk.cyan('MPG: HID write device opened: ' + device.path), 1);
-                    writeLog(chalk.cyan('MPG: feature report: ' + JSON.stringify(mpgWrite.getFeatureReport(6, 8))), 2);
-                }
-            }
-        });
-        if (!mpgRead) {
-            writeLog(chalk.yellow('MPG WARN: mpgType is "' + mpgType + '" but no matching HID device found (vendorId=0x' + vendorId.toString(16) + ' productId=0x' + productId.toString(16) + '). MPG will be inactive.'), 1);
-        }
-        if (mpgRead) {
-            mpgRead.on("data", function (data) {
-                writeLog(chalk.yellow('MPG read data: ' + JSON.stringify(data)), 3);
-                if (data) {
-                    parseMPGPacket(data);
-                }
-            });
-            mpgRead.on("error", function (data) {
-                mpgReadErrorLog(chalk.red('MPG read error: ') + JSON.stringify(data), 1);
-            });
-        }
-        if (mpgWrite) {
-            mpgWrite.on("data", function (data) {
-                writeLog(chalk.yellow('MPG write data: ' + JSON.stringify(data)), 3);
-            });
-            mpgWrite.on("error", function (data) {
-                mpgWriteErrorLog(chalk.red('MPG write error: ') + JSON.stringify(data), 1);
-            });
-        }
-        break;
-    }
-}
-
-
+const macro = [];
 const connection = createConnection({
     SerialPort, WebSocket, net, sockets: io.sockets, config, writeLog,
     onError(err) {
@@ -238,6 +185,7 @@ const connection = createConnection({
     },
     onClose() {
         queue?.clear();
+        mpg.reset?.();
         firmware = false;
         fVersion = fDate = undefined;
         feedOverride = spindleOverride = 100;
@@ -247,7 +195,7 @@ const connection = createConnection({
         queue = createQueue({ config, sockets: io.sockets, send: machineSend, action: doJobAction, writeLog });
         const receive = createProtocol({
             config, type, sockets: io.sockets, connection, queue, writeLog, jsonParseErrorLog,
-            mpg: { wPos: setMpgWPos, mPos: setMpgMPos, wOffset: setMpgWOffset },
+            mpg,
             onFirmware(info) {
                 firmware = info.firmware;
                 fVersion = info.version;
@@ -262,6 +210,13 @@ const connection = createConnection({
 });
 const machineSend = connection.send;
 let queue;
+const mpg = require('./mpg')(config.mpgType, {
+    io, writeLog, machineSend, mpgReadErrorLog, mpgWriteErrorLog, probe, jog,
+    stopMachine, resetMachine, setZero, gotoZero, feedOv, spindleOv, runMacro,
+    get paused() { return queue?.paused; },
+    get feedOverride() { return feedOverride; },
+    get spindleOverride() { return spindleOverride; },
+});
 
 function reportConnection(client) {
     connection.report(client, { firmware, version: fVersion, date: fDate });
@@ -1638,472 +1593,6 @@ function resetMachine() {
     }
 }
 
-//==========================
-// MPG implementation start
-//==========================
-
-// MPG CMD Byte Packet Names
-const MPG_CMD_START_BYTE = 0;
-const MPG_CMD_BYTE1 = 1;
-const MPG_CMD_PADDING = 2;
-const MPG_CMD_DIAL_BYTE = 3;
-const MPG_CMD_VELOCITY = 4;
-const MPG_CMD_BYTE2 = 5;
-
-// MPG DIAL Modes (CMD[3])
-const MPG_DIAL_OFF = 0x00;
-const MPG_DIAL_X_AXIS = 0x11;
-const MPG_DIAL_Y_AXIS = 0x12;
-const MPG_DIAL_Z_AXIS = 0x13;
-const MPG_DIAL_A_AXIS = 0x18;
-const MPG_DIAL_SPINDLE = 0x14;
-const MPG_DIAL_FEED = 0x15;
-
-var CMDS = [
-    {name: "sleep", value: [0x00, 0x00], gcode: "None"},
-    {name: "keyup", value: [0x00, 0x11], gcode: "\n"},
-    {name: "arrow1", value: [0x01, 0x10], gcode: "g28.3x0y0z0a0\n"}, //Set Zero
-    {name: "start_pause", value: [0x02, 0x13], gcode: "~ || !"},
-    {name: "rewind", value: [0x03, 0x12], gcode: "None"},
-    {name: "probez", value: [0x04, 0x15], gcode: "g28.3z0"},
-    {name: "macro3", value: [0x05, 0x14]},
-    {name: "half", value: [0x06, 0x17], gcode: "None"},
-    {name: "zero", value: [0x07, 0x16], gcode: "g28.3"},
-    {name: "safez", value: [0x08, 0x19], gcode: "g92"},
-    {name: "arrow2", value: [0x09, 0x18], gcode: "g0x0y0z0a0\n"}, //Go to zero
-    {name: "macro1", value: [0x0a, 0x1b]},
-    {name: "macro2", value: [0x0b, 0x1a]},
-    {name: "spindle", value: [0x0c, 0x1d], gcode: "None"},
-    {name: "step++", value: [0x0d, 0x1c], gcode: "\n"},
-    {name: "model", value: [0x0e, 0x1f]},
-    {name: "macro6", value: [0x0f, 0x1e]},
-    {name: "macro7", value: [0x10, 0x01]},
-    {name: "stop", value: [0x16, 0x07], gcode: "!\n%\n"},
-    {name: "reset", value: [0x17, 0x06], gcode: "None"},
-];
-
-var count = 15;
-var isJogging = false;
-var jogMode = "incremental"; //vs "continuous"
-var units = "mm";
-var stepDistance = 1;
-var jogVelocityMultiplier = 1;
-var velocityMin = 40; //mm/min
-var calculatedVelocity = velocityMin;
-var distanceTable = [10, 1, 0.1, 0.01];
-var stepMulTable = [0x0A, 0x08, 0x03, 0x01]
-
-function getDialSetting(dialByte) {
-    switch (dialByte) {
-        case(MPG_DIAL_OFF):
-            return ("DIAL_OFF");
-        case(MPG_DIAL_X_AXIS):
-            return ("X");
-        case(MPG_DIAL_Y_AXIS):
-            return ("Y");
-        case(MPG_DIAL_Z_AXIS):
-            return ("Z");
-        case(MPG_DIAL_A_AXIS):
-            return ("A");
-        case(MPG_DIAL_SPINDLE):
-            return ("SPINDLE");
-        case(MPG_DIAL_FEED):
-            return ("FEED");
-    }
-}
-
-function getStepDistance(){
-    return distanceTable[stepDistance];
-}
-
-function setStepDistance() {
-    stepDistance = stepDistance + 1;
-    if (stepDistance == 4) {
-        stepDistance = 0;
-    }
-}
-
-//Continuous is the machine will continue to jog as long as there are event dial events coming in.
-function doJogContinuous(dialSetting, cmd) {
-    //build our jog command
-    var velocity = cmd.value[1];
-    //We need to figure out if this is a negative move or a positive move
-    if (velocity > 0xaa) {
-        sign = "-";
-        velocity = 255 - velocity; // When rotating counter clockwise the velocity
-        //Comes in as 0xfe for 1 which we will subtract from 0xff to get a sane number
-    } else {
-        sign = ""
-    }
-    tmpCalc = (velocity * 10) * velocityMin;
-    if(tmpCalc > calculatedVelocity){
-        calculatedVelocity = tmpCalc; //If we are moving faster than previously we will increase our speed.
-    }
-    writeLog(chalk.cyan('MPG: sane velocity=' + velocity + ' calculatedVelocity=' + calculatedVelocity), 3);
-    cmd.gcode = "G91\nG1F" + calculatedVelocity + dialSetting + sign + count + "\n";
-    return (cmd);
-}
-
-//Incremental Will only single step then stop and wait for another click of the jog dial.
-function doJogIncremental(dialSetting, cmd) {
-    var sign = 1;
-    //build our jog command
-    //We need to figure out if this is a negative move or a positive move
-    if (cmd.value[1] > 0xaa) {
-        sign = -1;
-    }
-    var feed = 3000;
-    jog({dir: dialSetting, dist: sign * getStepDistance(), feed: feed});
-}
-
-function parseCommand(data) {
-    switch (mpgType) {
-        case 'HB03':
-        case 'HB04':
-            for (var i = 0; i < CMDS.length; i++) {
-                if (data[MPG_CMD_BYTE1] == CMDS[i].value[0]) { //&& data[MPG_CMD_BYTE2] == CMDS[i].value[1]) {
-
-                    if (data[MPG_CMD_VELOCITY] != 0x00) {
-                        //We got a velocity, Now this is a JOG command vs a Keyup command.
-                        var dist = 1;
-                        if (data[MPG_CMD_VELOCITY] > 0xaa) {
-                            dist = -1;
-                        }
-                        var dialSetting = getDialSetting(data[MPG_CMD_DIAL_BYTE]);
-                        switch(dialSetting) {
-                            case "DIAL_OFF":
-                                break;
-                            case "SPINDLE":
-                                return ({name: "spindleOverride", value: dist});
-                            case "FEED":
-                                return ({name: "feedOverride", value: dist});
-                            default:
-                                return ({name: "jog", value: [0x00, data[MPG_CMD_VELOCITY], 0x9a], gcode: "G1F100"})
-                        }
-                    }
-                    return (CMDS[i]);
-                }
-            }
-            break;
-    }
-    return null;
-}
-
-function parseMPGPacket(data) {
-    switch (mpgType) {
-    case 'HB03':
-    case 'HB04':
-        if (data[MPG_CMD_START_BYTE] == 0x04) { //0x04 is a constant for this device as the first byte
-            var dialSetting = getDialSetting(data[MPG_CMD_DIAL_BYTE]);
-            var tmpCmd = parseCommand(data);
-            //writeLog(tmpCmd, 3);
-
-            if (tmpCmd) {
-                writeLog(chalk.cyan('MPG: dial=' + dialSetting + ' cmd=' + tmpCmd.name + ' gcode=' + tmpCmd.gcode), 3);
-
-                switch (tmpCmd.name) {
-                    case("rewind"):
-                        io.sockets.emit('mpg', {key: 'rewind'});
-                        break;
-
-                    case("probez"):
-                        io.sockets.emit('mpg', {key: 'probez'});
-                        probe({direction: 'z', probeOffset: 0});
-                        break;
-
-                    case("spindle"):
-                        io.sockets.emit('mpg', {key: 'spindle'});
-                        laserTest({power: 1, duration: 0});
-                        break;
-
-                    case("safez"):
-                        io.sockets.emit('mpg', {key: 'safez'});
-                        writeLog(chalk.cyan('MPG: safez'), 1);
-                        break;
-
-                    case("stop"):
-                        io.sockets.emit('mpg', {key: 'stop'});
-                        stopMachine();
-                        break;
-
-                    case("keyup"):
-                        //If we were jogging we are in incremental mode
-                        //We need to exit this mode now that we are done jogging.
-                        if (isJogging) {
-                            isJogging = false;
-
-                            //What this does is if you are in continuous mode you will move until
-                            //you stop twisting the dial.  This will then issue a feedhold flush command.
-                            if (jogMode == "continuous") {
-                                sendStopFlush();
-                                calculatedVelocity = velocityMin;
-                            }
-
-                            machineSend("G90\n");
-                            writeLog(chalk.cyan('MPG: exiting jog mode'), 2);
-                        }
-                        break;
-
-                    case("jog"):
-                        writeLog(chalk.cyan('MPG: entering jog mode'), 2);
-                        isJogging = true;
-                        if (jogMode == "incremental") {
-                            doJogIncremental(dialSetting, tmpCmd);
-                        } else {
-                            tmpCmd = doJogContinuous(dialSetting, tmpCmd);
-                        }
-                        break;
-
-                    case("feedOverride"):
-                        feedOv(tmpCmd.value);
-                        break;
-
-                    case("spindleOverride"):
-                        spindleOv(tmpCmd.value);
-                        break;
-
-                    case("start_pause"):
-                        io.sockets.emit('mpg', {key: 'start_pause'});
-                        if (queue?.paused) {
-                            writeLog(chalk.cyan('MPG: sending resume (~)'), 1);
-                            machineSend('~');
-                        } else {
-                            machineSend('!');
-                            writeLog(chalk.cyan('MPG: sending feedhold/pause (!)'), 1);
-                        }
-                        break;
-
-                    case("half"):
-                        io.sockets.emit('mpg', {key: 'half'});
-                        writeLog(chalk.cyan('MPG: half'), 2);
-                        break;
-
-                    case("zero"):
-                        switch(dialSetting) {
-                            case "DIAL_OFF":
-                                break;
-                            case "SPINDLE":
-                                spindleOv(0);
-                                break;
-                            case "FEED":
-                                feedOv(0);
-                                break;
-                            default:
-                                setZero(dialSetting.toLowerCase());
-                                break;
-                        }
-                        break;
-
-                    case("arrow1"):
-                        io.sockets.emit('mpg', {key: 'arrow1'});
-                        setZero('all');
-                        break;
-
-                    case("arrow2"): //Arrow2 is, at least for now go to zero on all axis
-                        io.sockets.emit('mpg', {key: 'arrow2'});
-                        gotoZero('all');
-                        break;
-
-                    case("step++"):
-                        io.sockets.emit('mpg', {key: 'stepsize'});
-                        setStepDistance();
-                        var stepSize = getStepDistance();
-                        writeLog(chalk.cyan('MPG: step rate changed to ' + stepSize), 2);
-                        break;
-
-                    case("model"):
-                        if (jogMode == "incremental") {
-                            jogMode = "continuous";
-                        } else {
-                            jogMode = "incremental";
-                        }
-                        writeLog(chalk.cyan('MPG: jog mode changed to ' + jogMode), 2);
-                        break;
-
-                    case("sleep"):
-                        writeLog(chalk.cyan('MPG: sleep'), 3);
-                        break;
-
-                    case('reset'):
-                        io.sockets.emit('mpg', {key: 'reset'});
-                        resetMachine();
-                        break;
-
-                    case("macro1"):
-                        io.sockets.emit('mpg', {key: 'macro1'});
-                        writeLog(chalk.cyan('MPG: macro1'), 1);
-                        runMacro(1);
-                        break;
-
-                    case("macro2"):
-                        io.sockets.emit('mpg', {key: 'macro2'});
-                        writeLog(chalk.cyan('MPG: macro2'), 1);
-                        runMacro(2);
-                        break;
-
-                    case("macro3"):
-                        io.sockets.emit('mpg', {key: 'macro3'});
-                        writeLog(chalk.cyan('MPG: macro3'), 1);
-                        runMacro(3);
-                        break;
-
-                    case("macro6"):
-                        io.sockets.emit('mpg', {key: 'macro6'});
-                        writeLog(chalk.cyan('MPG: macro6'), 1);
-                        runMacro(6);
-                        break;
-
-                    case("macro7"):
-                        io.sockets.emit('mpg', {key: 'macro7'});
-                        writeLog(chalk.cyan('MPG: macro7'), 1);
-                        runMacro(7);
-                        break;
-
-                    default:
-                        writeLog(chalk.yellow('MPG WARN: uncaught command: ' + tmpCmd.name + ' value=' + JSON.stringify(tmpCmd.value)), 1);
-                        break;
-                }
-
-            } else {
-                writeLog(chalk.yellow('MPG WARN: dial=' + dialSetting + ' unknown command code: ' + JSON.stringify(Array.from(data))), 2);
-            }
-        }
-        break;
-    }
-}
-
-var hb04_write_data = {
-    /* header of our packet */
-    magic1 : 0xFE,      // 8 bit
-    magic2 : 0xFD,      // 8 bit
-    day : 0x0C,         // 8 bit
-    /* work pos */
-    x_wc_int : 0,       // 16 bit
-    x_wc_frac : 0,      // 16 bit
-    y_wc_int : 0,       // 16 bit
-    y_wc_frac : 0,      // 16 bit
-    z_wc_int : 0,       // 16 bit
-    z_wc_frac : 0,      // 16 bit
-    a_wc_int : 0,       // 16 bit
-    a_wc_frac : 0,      // 16 bit
-    /* machine pos */
-    x_mc_int : 0,       // 16 bit
-    x_mc_frac : 0,      // 16 bit
-    y_mc_int : 0,       // 16 bit
-    y_mc_frac : 0,      // 16 bit
-    z_mc_int : 0,       // 16 bit
-    z_mc_frac : 0,      // 16 bit
-    a_mc_int : 0,       // 16 bit
-    a_mc_frac : 0,      // 16 bit
-    /* speed */
-    feedrate_ovr : 100, // 16 bit
-    sspeed_ovr : 100,   // 16 bit
-    feedrate : 100,     // 16 bit
-    sspeed : 100,       // 16 bit
-    step_mul : 0x01,    // 8 bit
-    state : 0x01        // 8 bit
-};
-
-function setMpgWPos(pos) {
-    switch (mpgType) {
-        case 'HB03':
-        case 'HB04':
-            hb04_write_data.step_mul = stepMulTable[stepDistance];
-
-            hb04_write_data.x_wc_int = parseInt(Math.abs(pos.x));
-            var x_wc_frac = parseInt((Math.abs(pos.x) - hb04_write_data.x_wc_int) * 10000);
-            if (pos.x < 0) x_wc_frac = x_wc_frac | 0x8000;
-            hb04_write_data.x_wc_frac = x_wc_frac;
-
-            hb04_write_data.y_wc_int = parseInt(Math.abs(pos.y));
-            var y_wc_frac = parseInt((Math.abs(pos.y) - hb04_write_data.y_wc_int) * 10000);
-            if (pos.y < 0) y_wc_frac = y_wc_frac | 0x8000;
-            hb04_write_data.y_wc_frac = y_wc_frac;
-
-            hb04_write_data.z_wc_int = parseInt(Math.abs(pos.z));
-            var z_wc_frac = parseInt((Math.abs(pos.z) - hb04_write_data.z_wc_int) * 10000);
-            if (pos.z < 0) z_wc_frac = z_wc_frac | 0x8000;
-            hb04_write_data.z_wc_frac = z_wc_frac;
-
-            hb04_write_data.feedrate_int = parseInt(Math.abs(feedOverride));
-            var feedrate = parseInt((Math.abs(feedOverride) - hb04_write_data.feedrate_int) * 10000);
-            if (feedOverride < 0) feedrate = feedrate | 0x8000;
-            hb04_write_data.feedrate_ovr = feedrate;
-
-            hb04_write_data.spindle_int = parseInt(Math.abs(spindleOverride));
-            var spindle = parseInt((Math.abs(spindleOverride) - hb04_write_data.spindle_int) * 10000);
-            if (spindleOverride < 0) spindle = spindle | 0x8000;
-            hb04_write_data.sspeed_ovr = spindle;
-
-            writeMPG(hb04_write_data);
-            break;
-    }
-}
-
-function setMpgMPos(pos) {
-    switch (mpgType) {
-        case 'HB03':
-        case 'HB04':
-            hb04_write_data.step_mul = stepMulTable[stepDistance];
-
-            hb04_write_data.x_mc_int = parseInt(Math.abs(pos.x));
-            var x_mc_frac = parseInt((Math.abs(pos.x) - hb04_write_data.x_mc_int) * 10000);
-            if (pos.x < 0) x_mc_frac = x_mc_frac | 0x8000;
-            hb04_write_data.x_mc_frac = x_mc_frac;
-
-            hb04_write_data.y_mc_int = parseInt(Math.abs(pos.y));
-            var y_mc_frac = parseInt((Math.abs(pos.y) - hb04_write_data.y_mc_int) * 10000);
-            if (pos.y < 0) y_mc_frac = y_mc_frac | 0x8000;
-            hb04_write_data.y_mc_frac = y_mc_frac;
-
-            hb04_write_data.z_mc_int = parseInt(Math.abs(pos.z));
-            var z_mc_frac = parseInt((Math.abs(pos.z) - hb04_write_data.z_mc_int) * 10000);
-            if (pos.z < 0) z_mc_frac = z_mc_frac | 0x8000;
-            hb04_write_data.z_mc_frac = z_mc_frac;
-
-            writeMPG(hb04_write_data);
-            break;
-    }
-}
-
-function setMpgWOffset(pos) {
-    switch (mpgType) {
-        case 'HB03':
-        case 'HB04':
-            break;
-    }
-}
-
-function writeMPG(data) {
-    writeLog('WX:' + data.x_wc_int + '.' + data.x_wc_frac + ', WY:' + data.y_wc_int + '.' + data.y_wc_frac + ', WZ:' + data.z_wc_int + '.' + data.z_wc_frac, 3);
-    //console.log(JSON.stringify(data));
-    var part1 = [6, data.magic1, data.magic2, data.day, data.x_wc_int & 0xFF, data.x_wc_int >> 8, data.x_wc_frac & 0xFF, data.x_wc_frac >> 8];
-    writeLog(JSON.stringify(part1), 3);
-    var part2 = [6, data.y_wc_int & 0xFF, data.y_wc_int >> 8, data.y_wc_frac & 0xFF, data.y_wc_frac >> 8, data.z_wc_int & 0xFF, data.z_wc_int >> 8, data.z_wc_frac & 0xFF];
-    writeLog(JSON.stringify(part2), 3);
-    var part3 = [6, data.z_wc_frac >> 8, data.x_mc_int & 0xFF, data.x_mc_int >> 8, data.x_mc_frac & 0xFF, data.x_mc_frac >> 8, data.y_mc_int & 0xFF, data.y_mc_int >> 8];
-    writeLog(JSON.stringify(part3), 3);
-    var part4 = [6, data.y_mc_frac & 0xFF, data.y_mc_frac >> 8, data.z_mc_int & 0xFF, data.z_mc_int >> 8, data.z_mc_frac & 0xFF, data.z_mc_frac >> 8, data.feedrate_ovr & 0xFF];
-    writeLog(JSON.stringify(part4), 3);
-    var part5 = [6, data.feedrate_ovr >> 8, data.sspeed_ovr & 0xFF, data.sspeed_ovr >> 8, data.feedrate & 0xFF, data.feedrate >> 8, data.sspeed & 0xFF, data.sspeed >> 8];
-    writeLog(JSON.stringify(part5), 3);
-    var part6 = [6, data.step_mul, 0, 0, 0, 0, 0, 0]; //data.state
-    writeLog(JSON.stringify(part6), 3);
-
-    if (mpgWrite) {
-        mpgWrite.sendFeatureReport(part1);
-        mpgWrite.sendFeatureReport(part2);
-        mpgWrite.sendFeatureReport(part3);
-        mpgWrite.sendFeatureReport(part4);
-        mpgWrite.sendFeatureReport(part5);
-        mpgWrite.sendFeatureReport(part6);
-    }
-}
-//========================
-// MPG implementation end
-//========================
-
-
 function isElectron() {
     if (typeof window !== 'undefined' && window.process && window.process.type === 'renderer') {
         return true;
@@ -2129,16 +1618,7 @@ function writeLog(line, verb) {
             logFile.on('error', function(e) { console.error(e); });
         }
         var time = new Date().toISOString().replace(/T/, ' ').replace(/\..+/, '');
-        line = line.split(String.fromCharCode(0x1B) + '[31m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[32m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[33m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[34m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[35m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[36m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[37m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[38m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[39m').join('');
-        line = line.split(String.fromCharCode(0x1B) + '[94m').join('');
+        line = util.stripVTControlCharacters(String(line));
         logFile.write(time + ' ' + line + '\r\n');
     }
 }

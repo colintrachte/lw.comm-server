@@ -67,6 +67,39 @@ test('TinyG handles invalid JSON, zero coordinates and both legacy output format
   }
 });
 
+test('shared feature defaults remain independent across families and callers', () => {
+  const marlin = features.get('marlin');
+  marlin.pause = false;
+  assert.equal(features.get('repetier').pause, true);
+  assert.equal(features.get('marlin').pause, true);
+  assert.equal(features.get('smoothie').aAxes, true);
+  assert.equal(features.get('reprapfirmware').aAxes, false);
+  assert.equal(features.get('reprapfirmware').spindleOverride, true);
+  assert.equal(features.get('tinyg').spindleOverride, false);
+});
+
+test('optional pendant displays positions through the simulated HID writer', () => {
+  const { EventEmitter } = require('node:events');
+  const reports = [];
+  const HID = {
+    devices: () => ['read', 'write'].map(path => ({ path, vendorId: 4302, productId: 60272 })),
+    HID: class extends EventEmitter {
+      getFeatureReport() { return []; }
+      sendFeatureReport(bytes) { reports.push(bytes); }
+    },
+  };
+  const mpg = require('../mpg')('HB04', {
+    HID, writeLog() {}, feedOverride: 100, spindleOverride: 100,
+  });
+  mpg.wPos({ x: -1.25, y: 0, z: 2 });
+  assert.equal(reports.length, 6);
+  assert.deepEqual(reports[0].slice(4), [1, 0, 196, 137]);
+  mpg.mPos({ x: 3, y: 1, z: 2 });
+  // The low byte of machine X follows the report ID and high work Z fraction.
+  assert.equal(reports[2][2], 0);
+  assert.equal(reports[8][2], 3);
+});
+
 test('RepRap variants identify correctly and terminate SD and abort writes', t => {
   const s = fixture(t);
   for (const [banner, name] of [
