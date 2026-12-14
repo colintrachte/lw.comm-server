@@ -30,7 +30,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "echo \"Error: no test specified\" && exit 0",
+    "test": "node --test",
     "update_frontend": "git rm app/ -r -f && cp ../LaserWeb4/dist/. app/ -r -u && git add app/"
   },
   "keywords": [

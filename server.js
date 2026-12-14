@@ -26,11 +26,7 @@
 */
 
 const config = require('./config');
-const { SerialPort, ReadlineParser } = require('serialport');
-const websockets = require('socket.io');
-const http = require('http');
-const WebSocket = require('ws');
-const net = require('net');
+const { ReadlineParser } = require('serialport');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
@@ -42,10 +38,16 @@ const chalk = require('chalk');
 const axios = require('axios'); // proxy for remote webcams
 const grblStrings = require('./grblStrings.js');
 const firmwareFeatures = require('./firmwareFeatures.js');
-const { exec } = require('child_process'); //Support for running OS commands before and after jobs
 const settings = require('./settings');
 
-exports.LWCommServer=function(config){
+exports.LWCommServer = function (config, {
+    SerialPort = require('serialport').SerialPort,
+    websockets = require('socket.io'),
+    http = require('node:http'),
+    WebSocket = require('ws'),
+    net = require('node:net'),
+    exec = require('node:child_process').exec, // Support for running OS commands before and after jobs
+} = {}) {
 
 //var EventEmitter = require('events').EventEmitter;
 //var qs = require('querystring');
