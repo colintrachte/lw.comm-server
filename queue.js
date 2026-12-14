@@ -68,16 +68,18 @@ module.exports = function createQueue({ config, sockets, send, action, writeLog 
       lines.push(line);
     }
     if (lines.length === start) return;
-    if (job) {
-      jobs.push({ data, address, start, end: lines.length, started: new Date() });
-      // Send qCount only when a job is running, every 500 ms.
-      counter ??= setInterval(() => {
-        if (jobs.length) sockets.emit('qCount', lines.length - acknowledged);
-      }, 500);
-      sockets.emit('runStatus', 'running');
-      action(config.jobOnStart); // Run before job starts.
-    }
+    if (job) jobs.push({ data, address, start, end: lines.length });
     pump();
+  }
+
+  function startJob(job) {
+    job.started = new Date();
+    // Send qCount only when a job is running, every 500 ms.
+    counter = setInterval(() => {
+      if (jobs[0] === job) sockets.emit('qCount', lines.length - acknowledged);
+    }, 500);
+    sockets.emit('runStatus', 'running');
+    action(config.jobOnStart); // Run before job starts.
   }
 
   function cost(line) {
@@ -102,8 +104,13 @@ module.exports = function createQueue({ config, sockets, send, action, writeLog 
 
   function pump() {
     if (!firmware || paused || failed) return;
+    const job = jobs[0];
+    // A job owns its hooks until the last acknowledgment. Keep later work
+    // queued, even when there is room left in the controller's buffer.
+    const end = job?.end ?? lines.length;
     let batch = '';
-    while (sent < lines.length) {
+    while (sent < end) {
+      if (job && sent === job.start && acknowledged < job.start) break;
       const line = lines[sent] + '\n';
       const size = cost(line);
       if (size > capacity) {
@@ -112,6 +119,7 @@ module.exports = function createQueue({ config, sockets, send, action, writeLog 
         return;
       }
       if (used + size > capacity) break; // Not enough space left in send buffer.
+      if (job && sent === job.start) startJob(job);
       // Add gcode to send buffer. Fast streaming is disabled by default.
       if ((firmware === 'grbl' && new_grbl_buffer) || (firmware === 'smoothie' && smoothie_buffer)) {
         batch += line;
@@ -134,7 +142,7 @@ module.exports = function createQueue({ config, sockets, send, action, writeLog 
 
   function report(client) {
     const job = jobs[0];
-    if (!job) return;
+    if (!job?.started) return;
     client.emit('runningJobStatus', 'Running job started @ ' + job.started.toLocaleTimeString() +
       ' on ' + job.started.toLocaleDateString() + ' from ' + job.address + '<br/>Queue: ' + progress(job));
   }
@@ -149,10 +157,8 @@ module.exports = function createQueue({ config, sockets, send, action, writeLog 
       if (job && acknowledged === job.end) {
         jobs.shift();
         writeLog('Job started at ' + job.started + ', finished at ' + new Date() + ': ' + progress(job), 1);
-        if (!jobs.length) {
-          clearInterval(counter);
-          counter = undefined;
-        }
+        clearInterval(counter);
+        counter = undefined;
         sockets.emit('qCount', lines.length - acknowledged);
         sockets.emit('runStatus', 'finished');
         action(config.jobOnFinish); // Run once after job acknowledgment.

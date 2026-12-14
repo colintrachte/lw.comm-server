@@ -163,7 +163,7 @@ The frontend communicates with the server via WebSocket events.
 
 ---
 
-A job reports `finished` once the controller acknowledges its last queued line. This describes communications progress. It does not confirm physical motion has ended. An interrupted connection discards the old queue. After a controller error, review the report and clear the queue before submitting more work.
+A job reports `finished` once the controller acknowledges its last queued line. Only then does the next queued job start. This describes communications progress. It does not confirm physical motion has ended. An interrupted connection discards the old queue. After a controller error, review the report and clear the queue before submitting more work.
 
 ## Development and testing
 
