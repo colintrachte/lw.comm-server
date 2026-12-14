@@ -76,3 +76,31 @@ test('firmware timeout closes only the unrecognized session', t => {
   assert.equal(s.values('connectStatus').at(-1), 'Connect');
   assert.equal(s.timers(1000).length, 0);
 });
+
+test('legacy USB baud labels and client-supplied reset flags are preserved', t => {
+  const s = fixture(t, { resetOnConnect: 1 });
+  s.ui.emit('connectTo', 'USB,port,baud115200,false');
+  const device = s.devices[0];
+  device.emit('open');
+  assert.equal(device.baudRate, 115200);
+  assert.deepEqual(device.writes, ['\n']);
+  s.ui.emit('getConnectStatus');
+  assert.deepEqual(s.values('activeBaudRate'), [115200]);
+});
+
+test('port discovery recovers from a rejected scan and broadcasts later changes', async t => {
+  const s = fixture(t);
+  const tick = s.timers(2000)[0].callback;
+  await new Promise(resolve => setImmediate(resolve));
+  s.list.mock.mockImplementationOnce(async () => { throw new Error('busy'); });
+  tick();
+  await new Promise(resolve => setImmediate(resolve));
+  s.list.mock.mockImplementation(async () => [{ path: 'USB-test' }]);
+  tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(s.values('ports').at(-1), [{ path: 'USB-test' }]);
+  const count = s.values('ports').length;
+  tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(s.values('ports').length, count);
+});

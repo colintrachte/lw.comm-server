@@ -108,7 +108,7 @@ module.exports = function createConnection({
       if (!address) throw new Error('Missing controller address');
       switch (type) {
         case 'usb':
-          device = new SerialPort({ path: address, baudRate: parseInt(baud, 10) });
+          device = new SerialPort({ path: address, baudRate: parseInt(baud?.replace('baud', ''), 10) });
           break;
         case 'telnet':
           device = net.connect(23, address);
