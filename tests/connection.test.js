@@ -45,3 +45,34 @@ test('simultaneous port refreshes share a scan', async t => {
   assert.equal(s.list.mock.callCount(), 1);
   assert.deepEqual(s.values('ports').at(-1), []);
 });
+
+test('an opening failure releases the slot and duplicate connects do not race', t => {
+  const s = fixture(t);
+  s.ui.emit('connectTo', 'usb,port,115200');
+  s.ui.emit('connectTo', 'telnet,other');
+  assert.equal(s.devices.length, 1);
+  s.devices[0].emit('error', new Error('open failed'));
+  assert.deepEqual(s.values('error'), ['open failed']);
+  s.open('esp8266').receive('Grbl 1.1h\n');
+  assert.equal(s.devices.length, 2);
+  assert.equal(s.values('firmware')[0].firmware, 'grbl');
+});
+
+test('a partial frame cannot leak across reconnects', t => {
+  const s = fixture(t);
+  const old = s.open('esp8266');
+  old.receive('unfinished');
+  old.close();
+  const next = s.open('esp8266');
+  old.receive('late\n');
+  next.receive('fresh\n');
+  assert.deepEqual(s.values('data'), ['fresh']);
+});
+
+test('firmware timeout closes only the unrecognized session', t => {
+  const s = fixture(t);
+  s.open('telnet');
+  s.timers(10000)[0].callback();
+  assert.equal(s.values('connectStatus').at(-1), 'Connect');
+  assert.equal(s.timers(1000).length, 0);
+});

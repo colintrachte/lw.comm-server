@@ -25,8 +25,9 @@
 
 */
 
-const config = require('./config');
-const { ReadlineParser } = require('serialport');
+const createConnection = require('./connection');
+const createProtocol = require('./protocol');
+const createQueue = require('./queue');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
@@ -36,7 +37,6 @@ const url = require('url');
 const util = require('util');
 const chalk = require('chalk');
 const axios = require('axios'); // proxy for remote webcams
-const grblStrings = require('./grblStrings.js');
 const firmwareFeatures = require('./firmwareFeatures.js');
 const settings = require('./settings');
 
@@ -49,53 +49,17 @@ exports.LWCommServer = function (config, {
     exec = require('node:child_process').exec, // Support for running OS commands before and after jobs
 } = {}) {
 
+
 //var EventEmitter = require('events').EventEmitter;
 //var qs = require('querystring');
 
 var logFile;
-var connectionType, connections = [];
-var gcodeQueue = [];
-var port, parser, isConnected, connectedTo, portsList;
-var telnetSocket, espSocket, connectedIp;
-var telnetBuffer, espBuffer;
-
-var statusLoop, queueCounter, listPortsLoop = false, listPortsBusy = false;
-var lastSent = '', paused = false, blocked = false;
-
-var firmware, fVersion, fDate;
+var connections = [];
+var firmware = false, fVersion, fDate;
 var feedOverride = 100;
 var spindleOverride = 100;
 var laserTestOn = false;
-
-var runningJob;
-var startTime;
-var queueLen;
-var queuePos = 0;
-var queuePointer = 0;
-var readyToSend = true;
-var jobRequestIP;
-
-var optimizeGcode = false;
-
 var supportedInterfaces = ['USB', 'ESP8266', 'Telnet'];
-
-var GRBL_RX_BUFFER_SIZE = config.grblBufferSize;            // max. chars (default: 128)
-var grblBufferSize = [];
-var new_grbl_buffer = false;
-
-var SMOOTHIE_RX_BUFFER_SIZE = config.smoothieBufferSize;    // max. length of one command line (default: 64)
-var smoothie_buffer = false;
-var lastMode;
-
-var TINYG_RX_BUFFER_SIZE = config.tinygBufferSize;          // max. lines of gcode to send before wait for ok (default: 24)
-var tinygBufferSize = TINYG_RX_BUFFER_SIZE;                 // init space left
-var jsObject;
-
-var REPRAP_RX_BUFFER_SIZE = config.reprapBufferSize;        // max. lines of gcode to send before wait for ok (default: 2)
-var reprapBufferSize = REPRAP_RX_BUFFER_SIZE;               // init space left
-var reprapWaitForPos = false;
-
-var xPos = 0.00, yPos = 0.00, zPos = 0.00, aPos = 0.00;
 
 // Returns a wrapper around writeLog that suppresses repeated identical messages.
 // After the first log, subsequent calls within cooldownMs are silently counted;
@@ -117,9 +81,6 @@ function makeThrottledLog(cooldownMs) {
         }
     };
 }
-var xOffset = 0.00, yOffset = 0.00, zOffset = 0.00, aOffset = 0.00;
-var has4thAxis = false;
-
 function getLocalIP() {
     const ifaces = os.networkInterfaces();
     for (const name of Object.keys(ifaces)) {
@@ -155,7 +116,6 @@ writeLog(chalk.green(' '), 0);
 // Each suppresses repeated messages and emits a single "was suppressed N times" notice.
 var webcamStreamErrorLog = makeThrottledLog(5000);
 var portErrorLog = makeThrottledLog(5000);
-var send1QNotConnectedLog = makeThrottledLog(5000);
 var mpgReadErrorLog = makeThrottledLog(5000);
 var mpgWriteErrorLog = makeThrottledLog(5000);
 var jsonParseErrorLog = makeThrottledLog(5000);
@@ -270,6 +230,43 @@ if (mpgType != 0){
 }
 
 
+const connection = createConnection({
+    SerialPort, WebSocket, net, sockets: io.sockets, config, writeLog,
+    onError(err) {
+        portErrorLog(chalk.red('PORT ERROR: ') + chalk.blue(err.message), 1);
+        io.sockets.emit('error', err.message);
+    },
+    onClose() {
+        queue?.clear();
+        firmware = false;
+        fVersion = fDate = undefined;
+        feedOverride = spindleOverride = 100;
+        laserTestOn = false;
+    },
+    onOpen(type, reset) {
+        queue = createQueue({ config, sockets: io.sockets, send: machineSend, action: doJobAction, writeLog });
+        const receive = createProtocol({
+            config, type, sockets: io.sockets, connection, queue, writeLog, jsonParseErrorLog,
+            mpg: { wPos: setMpgWPos, mPos: setMpgMPos, wOffset: setMpgWOffset },
+            onFirmware(info) {
+                firmware = info.firmware;
+                fVersion = info.version;
+                fDate = info.date;
+                queue.configure(firmware, type);
+            },
+        });
+        // Ctrl-X resets firmware. A newline asks Smoothie for its welcome string.
+        machineSend(reset ? String.fromCharCode(0x18) : '\n');
+        return receive;
+    },
+});
+const machineSend = connection.send;
+let queue;
+
+function reportConnection(client) {
+    connection.report(client, { firmware, version: fVersion, date: fDate });
+}
+
 // WebSocket connection from frontend
 io.sockets.on('connection', function (appSocket) {
 
@@ -281,97 +278,16 @@ io.sockets.on('connection', function (appSocket) {
     writeLog(chalk.yellow('Connect (' + connections.indexOf(appSocket) + ') ') + chalk.blue('Sending Interfaces list: ' + supportedInterfaces), 1);
     appSocket.emit('interfaces', supportedInterfaces);
 
-    // check available ports
-    SerialPort.list().then(ports => {
-        portsList = ports;
-        let portPaths= new Array();
-        for (var i = 0; i < ports.length; i++) {
-              portPaths.push(ports[i].path);
-        }
-        writeLog(chalk.yellow('Connect(' + connections.indexOf(appSocket) + ') ') + chalk.blue('Sending Ports list: ' + portPaths), 1);
-        appSocket.emit('ports', portsList);
-    }).catch(function (err) {
-        writeLog(chalk.red('ERROR: ') + chalk.yellow('Failed to list serial ports on connect: ' + err.message), 1);
-    });
-    // recheck ports every 2s
-    if (!listPortsLoop) {
-        listPortsLoop = setInterval(function () {
-            if (listPortsBusy) return; // skip if a previous list() call is still in flight
-            listPortsBusy = true;
-            SerialPort.list().then(ports => {
-                listPortsBusy = false;
-                if (JSON.stringify(ports) != JSON.stringify(portsList)) {
-                    portsList = ports;
-                    io.sockets.emit('ports', portsList);
-                    let portPaths= new Array();
-                    for (var i = 0; i < ports.length; i++) {
-                          portPaths.push(ports[i].path);
-                    }
-                    writeLog(chalk.yellow('Ports changed: ' + portPaths), 1);
-                }
-            }).catch(function (err) {
-                listPortsBusy = false;
-                writeLog(chalk.red('ERROR: ') + chalk.yellow('Failed to list serial ports: ' + err.message), 1);
-            });
-        }, 2000);
-    }
-
-    if (isConnected) {
-        appSocket.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-        if (port) {
-            appSocket.emit('connectStatus', 'opened:' + port.path);
-            appSocket.emit('activePort', port.path);
-            appSocket.emit('activeBaudRate', port.baudRate);
-        } else {
-            appSocket.emit('connectStatus', 'opened:' + connectedTo);
-            appSocket.emit('activeIP', connectedTo);
-        }
-        if (runningJob) {
-            let currentTime = new Date(Date.now());
-            let elapsedTimeMS = currentTime.getTime() - startTime.getTime();
-            let elapsedTime = Math.round(elapsedTimeMS / 1000);
-            let speed = (queuePointer / elapsedTime);
-            if (speed >= 100) speed = speed.toFixed(0);
-            else speed = speed.toPrecision(3);
-            let pct = ((queuePointer / queueLen) * 100).toFixed(1);
-            appSocket.emit('runningJobStatus', 'Running job started @ ' + startTime.toLocaleTimeString() + ' on ' + startTime.toLocaleDateString() + ' from ' + jobRequestIP + '<br/>Queue: ' + queuePointer + ' done of ' + queueLen + ' (' + pct + '%, ave. ' + speed + ' lines/s)');
-        }
-    } else {
-        appSocket.emit('connectStatus', 'Connect');
-    }
+    connection.watch(appSocket);
+    reportConnection(appSocket);
+    queue?.report(appSocket);
 
     appSocket.on('firstLoad', function () {
         writeLog(chalk.yellow('INFO: ') + chalk.blue('FirstLoad called'), 1);
         appSocket.emit('serverConfig', config);
         appSocket.emit('interfaces', supportedInterfaces);
-        SerialPort.list().then(ports => {
-            appSocket.emit('ports', ports);
-        }).catch(function (err) {
-            writeLog(chalk.red('ERROR: ') + chalk.yellow('Failed to list serial ports on firstLoad: ' + err.message), 1);
-        });
-        if (isConnected) {
-            appSocket.emit('activeInterface', connectionType);
-            switch (connectionType) {
-            case 'usb':
-                appSocket.emit('activePort', port.path);
-                appSocket.emit('activeBaudRate', port.baudRate);
-                break;
-            case 'telnet':
-                appSocket.emit('activeIP', connectedTo);
-                break;
-            case 'esp8266':
-                appSocket.emit('activeIP', connectedTo);
-                break;
-            }
-            appSocket.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-            if (port) {
-                appSocket.emit('connectStatus', 'opened:' + port.path);
-            } else {
-                appSocket.emit('connectStatus', 'opened:' + connectedTo);
-            }
-        } else {
-            appSocket.emit('connectStatus', 'Connect');
-        }
+        connection.refresh(appSocket);
+        reportConnection(appSocket);
         appSocket.emit('settingsData', settings.load());
     });
     // Send persisted UI settings to a newly connected client
@@ -409,38 +325,12 @@ io.sockets.on('connection', function (appSocket) {
 
     appSocket.on('getPorts', function () { // Refresh serial port list
         writeLog(chalk.yellow('INFO: ') + chalk.blue('Requesting Ports list '), 1);
-        SerialPort.list().then(ports => {
-            appSocket.emit('ports', ports);
-        }).catch(function (err) {
-            writeLog(chalk.red('ERROR: ') + chalk.yellow('Failed to list serial ports on getPorts: ' + err.message), 1);
-        });
+        connection.refresh(appSocket);
     });
 
     appSocket.on('getConnectStatus', function () { // Report active serial port to web-client
         writeLog(chalk.yellow('INFO: ') + chalk.blue('getConnectStatus'), 1);
-        if (isConnected) {
-            appSocket.emit('activeInterface', connectionType);
-            switch (connectionType) {
-            case 'usb':
-                appSocket.emit('activePort', port.path);
-                appSocket.emit('activeBaudRate', port.baudRate);
-                break;
-            case 'telnet':
-                appSocket.emit('activeIP', connectedTo);
-                break;
-            case 'esp8266':
-                appSocket.emit('activeIP', connectedTo);
-                break;
-            }
-            appSocket.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-            if (port) {
-                appSocket.emit('connectStatus', 'opened:' + port.path);
-            } else {
-                appSocket.emit('connectStatus', 'opened:' + connectedTo);
-            }
-        } else {
-            appSocket.emit('connectStatus', 'Connect');
-        }
+        reportConnection(appSocket);
     });
 
     appSocket.on('getFirmware', function (data) { // Deliver Firmware to Web-Client
@@ -452,1608 +342,19 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('getRunningJob', function (data) { // Deliver running Job to Web-Client
-        appSocket.emit('runningJob', runningJob);
+        appSocket.emit('runningJob', queue?.runningJob ?? null);
     });
 
-    appSocket.on('connectTo', function (data) { // If a user picks a port to connect to, open a Node SerialPort Instance to it
-        data = data.split(',');
-        let reset = false;
-        if (config.resetOnConnect == 1) reset = true;
-        writeLog(chalk.yellow('INFO: ') + chalk.blue('Connecting to ' + data), 1);
-        if (!isConnected) {
-            connectionType = data[0].toLowerCase();
-            if (data.length >= 4) {  // if client supplies true/false, use that
-                switch(data[3]) {
-                case 'true':
-                    reset = true;
-                    break;
-                case 'false':
-                    reset = false;
-                    break;
-                }
-            }
-            firmware = false;
-            switch (connectionType) {
-            case 'usb':
-                port = new SerialPort({
-                    path: data[1],
-                    baudRate: parseInt(data[2].replace('baud', ''))
-                });
-                const parser = port.pipe(new ReadlineParser({ delimiter: '\n' }))
-                // parser.on('data', console.log)  // uncomment to dump raw data from the connected port
-                io.sockets.emit('connectStatus', 'opening:' + port.path);
+    // If a user picks a port, open a serial, Telnet or ESP8266 connection.
+    appSocket.on('connectTo', connection.connect);
 
-                // Serial port events -----------------------------------------------
-                port.on('open', function () {
-                    io.sockets.emit('activePort', {port: port.path, baudrate: port.baudRate});
-                    io.sockets.emit('connectStatus', 'opened:' + port.path);
-                    if (reset) {
-                        port.write(String.fromCharCode(0x18)); // ctrl-x (reset firmware)
-                        writeLog('Sent: ctrl-x', 1);
-                    } else {
-                        machineSend('\n'); // this causes smoothie to send the welcome string
-                        writeLog('Sent: \\n', 1);
-                    }
-                    setTimeout(function () { //wait for controller to be ready
-                        if (!firmware) { // Grbl should be already detected
-                            machineSend('version\n'); // Check if it's Smoothieware?
-                            writeLog('Sent: version', 2);
-                            setTimeout(function () {  // Wait for Smoothie to answer
-                                if (!firmware) {     // If still not set
-                                    machineSend('{fb:n}\n'); // Check if it's TinyG
-                                    writeLog('Sent: {fb:n}', 2);
-                                    setTimeout(function () {  // Wait for TinyG to answer
-                                        if (!firmware) {     // If still not set
-                                            machineSend('M115\n'); // Check if it's Repetier, Marlin, MK, RepRap
-                                            reprapBufferSize--;
-                                            writeLog('Sent: M115', 2);
-                                        }
-                                    }, config.tinygWaitTime * 1000);
-                                }
-                            }, config.smoothieWaitTime * 1000);
-                        }
-                    }, config.grblWaitTime * 1000);
-                    if (config.firmwareWaitTime > 0) {
-                        setTimeout(function () {
-                            // Close port if we don't detect supported firmware after 2s.
-                            if (!firmware) {
-                                writeLog('No supported firmware detected. Closing port ' + port.path, 1);
-                                io.sockets.emit('data', 'No supported firmware detected. Closing port ' + port.path);
-                                io.sockets.emit('connectStatus', 'closing:' + port.path);
-                                clearInterval(queueCounter);
-                                clearInterval(statusLoop);
-                                gcodeQueue.length = 0; // dump the queue
-                                grblBufferSize.length = 0; // dump bufferSizes
-                                tinygBufferSize = TINYG_RX_BUFFER_SIZE; // reset tinygBufferSize
-                                reprapBufferSize = REPRAP_RX_BUFFER_SIZE; // reset reprapBufferSize
-                                reprapWaitForPos = false;
-                                port.close();
-                            }
-                        }, config.firmwareWaitTime * 1000);
-                    }
-                    //machineSend("M115\n");    // Lets check if its Marlin?
-
-                    writeLog(chalk.yellow('INFO: ') + 'Connected to ' + port.path + ' at ' + port.baudRate, 1);
-                    isConnected = true;
-                    connectedTo = port.path;
-
-                    // Start interval for qCount messages to socket clients
-//                        queueCounter = setInterval(function () {
-//                            io.sockets.emit('qCount', gcodeQueue.length - queuePointer);
-//                        }, 500);
-                });
-
-                port.on('close', function () { // open errors will be emitted as an error event
-                    clearInterval(queueCounter);
-                    clearInterval(statusLoop);
-                    io.sockets.emit("connectStatus", 'closed:');
-                    io.sockets.emit("connectStatus", 'Connect');
-                    isConnected = false;
-                    connectedTo = false;
-                    firmware = false;
-                    paused = false;
-                    blocked = false;
-                    writeLog(chalk.yellow('INFO: ') + chalk.blue('Port closed'), 1);
-                });
-
-                port.on('error', function (err) { // open errors will be emitted as an error event
-                    portErrorLog(chalk.red('PORT ERROR: ') + chalk.blue(err.message), 1);
-                    io.sockets.emit('error', err.message);
-                    io.sockets.emit('connectStatus', 'closed:');
-                    io.sockets.emit('connectStatus', 'Connect');
-                });
-
-                parser.on('data', function (data) {
-                    //data = data.toString().trimStart();
-                    // Strip GRBL 0.x framing prefix {count/total} if present
-                    var framingMatch = data.match(/^\{\d+\/\d+\}(.*)/);
-                    if (framingMatch) { data = framingMatch[1]; }
-                    writeLog('Recv: ' + data, 3);
-                    if (data.indexOf('ok') === 0) { // Got an OK so we are clear to send
-                        if (firmware === 'grbl') {
-                            grblBufferSize.shift();
-                        }
-                        if (firmware === 'repetier' || firmware === 'marlinkimbra' || firmware === 'marlin' || firmware === 'reprapfirmware') {
-                            reprapBufferSize++;
-                        }
-                        blocked = false;
-                        send1Q();
-                    } else if (data.indexOf('<') === 0) { // Got statusReport (Grbl & Smoothieware)
-                        var state = data.substring(1, data.search(/(,|\|)/));
-                        //appSocket.emit('runStatus', state);
-                        io.sockets.emit('data', data);
-                        if (firmware == 'grbl') {
-                            // Extract wPos (for Grbl > 1.1 only!)
-                            var startWPos = data.search(/wpos:/i) + 5;
-                            var wPos;
-                            if (startWPos > 5) {
-                                var wPosLen = data.substr(startWPos).search(/>|\|/);
-                                wPos = data.substr(startWPos, wPosLen).split(/,/);
-                            }
-                            if (Array.isArray(wPos)) {
-                                var send = true;
-                                if (xPos !== parseFloat(wPos[0]).toFixed(config.posDecimals)) {
-                                    xPos = parseFloat(wPos[0]).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (yPos !== parseFloat(wPos[1]).toFixed(config.posDecimals)) {
-                                    yPos = parseFloat(wPos[1]).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (zPos !== parseFloat(wPos[2]).toFixed(config.posDecimals)) {
-                                    zPos = parseFloat(wPos[2]).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (wPos.length > 3) {
-                                    if (aPos !== parseFloat(wPos[3]).toFixed(config.posDecimals)) {
-                                        aPos = parseFloat(wPos[3]).toFixed(config.posDecimals);
-                                        send = true;
-                                        has4thAxis = true;
-                                    }
-                                }
-                                if (send) {
-                                    if (has4thAxis) {
-                                        io.sockets.emit('wPos', {x: xPos, y: yPos, z: zPos, a: aPos});
-                                        setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                                    } else {
-                                        io.sockets.emit('wPos', {x: xPos, y: yPos, z: zPos});
-                                        setMpgWPos({x: xPos, y: yPos, z: zPos});
-                                    }
-                                }
-                            }
-                            // Extract work offset (for Grbl > 1.1 only!)
-                            var startWCO = data.search(/wco:/i) + 4;
-                            var wco;
-                            if (startWCO > 4) {
-                                wco = data.replace('>', '').substr(startWCO).split(/,|\|/, 4);
-                            }
-                            if (Array.isArray(wco)) {
-                                xOffset = parseFloat(wco[0]).toFixed(config.posDecimals);
-                                yOffset = parseFloat(wco[1]).toFixed(config.posDecimals);
-                                zOffset = parseFloat(wco[2]).toFixed(config.posDecimals);
-                                if (has4thAxis) {
-                                    aOffset = parseFloat(wco[3]).toFixed(config.posDecimals);
-                                }
-                                if (send) {
-                                    if (has4thAxis) {
-                                        io.sockets.emit('wOffset', {x: xOffset, y: yOffset, z: zOffset, a: aOffset});
-                                        setMpgWOffset({x: xOffset, y: yOffset, z: zOffset, a: aOffset});
-                                    } else {
-                                        io.sockets.emit('wOffset', {x: xOffset, y: yOffset, z: zOffset});
-                                        setMpgWOffset({x: xOffset, y: yOffset, z: zOffset});
-                                    }
-                                }
-                            }
-                        }
-                        if (firmware == 'smoothie') {
-                            // Extract wPos (for Smoothieware only!)
-                            var startWPos = data.search(/wpos:/i) + 5;
-                            var wPos;
-                            if (startWPos > 5) {
-                                wPos = data.replace('>', '').substr(startWPos).split(/,/, 4);
-                            }
-                            if (Array.isArray(wPos)) {
-                                var send = true;
-                                if (xPos !== wPos[0]) {
-                                    xPos = wPos[0];
-                                    send = true;
-                                }
-                                if (yPos !== wPos[1]) {
-                                    yPos = wPos[1];
-                                    send = true;
-                                }
-                                if (zPos !== wPos[2]) {
-                                    zPos = wPos[2];
-                                    send = true;
-                                }
-                                if (wPos.length > 3) {
-                                    if (aPos !== wPos[3]) {
-                                        aPos = wPos[3];
-                                        send = true;
-                                        has4thAxis = true;
-                                    }
-                                }
-                                if (send) {
-                                    if (has4thAxis) {
-                                        io.sockets.emit('wPos', {x: parseFloat(xPos).toFixed(config.posDecimals), y: parseFloat(yPos).toFixed(config.posDecimals), z: parseFloat(zPos).toFixed(config.posDecimals), a: parseFloat(aPos).toFixed(config.posDecimals)});
-                                        setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                                    } else {
-                                        io.sockets.emit('wPos', {x: parseFloat(xPos).toFixed(config.posDecimals), y: parseFloat(yPos).toFixed(config.posDecimals), z: parseFloat(zPos).toFixed(config.posDecimals)});
-                                        setMpgWPos({x: xPos, y: yPos, z: zPos});
-                                    }
-                                }
-                            }
-                            // Extract mPos (for Smoothieware only!)
-                            var startMPos = data.search(/mpos:/i) + 5;
-                            var mPos;
-                            if (startMPos > 5) {
-                                mPos = data.replace('>', '').substr(startMPos).split(/,|\|/, 4);
-                            }
-                            if (Array.isArray(mPos)) {
-                                var send = false;
-                                if (xOffset != mPos[0] - xPos) {
-                                    xOffset = mPos[0] - xPos;
-                                    send = true;
-                                }
-                                if (yOffset != mPos[1] - yPos) {
-                                    yOffset = mPos[1] - yPos;
-                                    send = true;
-                                }
-                                if (zOffset != mPos[2] - zPos) {
-                                    zOffset = mPos[2] - zPos;
-                                    send = true;
-                                }
-                                if (has4thAxis) {
-                                    if (aOffset != mPos[3] - aPos) {
-                                        aOffset = mPos[3] - aPos;
-                                        send = true;
-                                    }
-                                }
-                                if (send) {
-                                    if (has4thAxis) {
-                                        io.sockets.emit('wOffset', {x: parseFloat(xOffset).toFixed(config.posDecimals), y: parseFloat(yOffset).toFixed(config.posDecimals), z: parseFloat(zOffset).toFixed(config.posDecimals), a: parseFloat(aOffset).toFixed(config.posDecimals)});
-                                        setMpgWOffset({x: xOffset, y: yOffset, z: zOffset, a: aOffset});
-                                    } else {
-                                        io.sockets.emit('wOffset', {x: parseFloat(xOffset).toFixed(config.posDecimals), y: parseFloat(yOffset).toFixed(config.posDecimals), z: parseFloat(zOffset).toFixed(config.posDecimals)});
-                                        setMpgWOffset({x: xOffset, y: yOffset, z: zOffset});
-                                    }
-                                }
-                            }
-                        }
-                        // Extract override values (for Grbl > v1.1 only!)
-                        var startOv = data.search(/ov:/i) + 3;
-                        if (startOv > 3) {
-                            var ov = data.replace('>', '').substr(startOv).split(/,|\|/, 3);
-                            if (Array.isArray(ov)) {
-                                if (ov[0]) {
-                                    io.sockets.emit('feedOverride', ov[0]);
-                                }
-                                if (ov[1]) {
-                                    io.sockets.emit('rapidOverride', ov[1]);
-                                }
-                                if (ov[2]) {
-                                    io.sockets.emit('spindleOverride', ov[2]);
-                                }
-                            }
-                        }
-                        // Extract realtime Feed and Spindle (for Grbl > v1.1 only!)
-                        var startFS = data.search(/FS:/i) + 3;
-                        if (startFS > 3) {
-                            var fs = data.replace('>', '').substr(startFS).split(/,|\|/, 2);
-                            if (Array.isArray(fs)) {
-                                if (fs[0]) {
-                                    io.sockets.emit('realFeed', fs[0]);
-                                }
-                                if (fs[1]) {
-                                    io.sockets.emit('realSpindle', fs[1]);
-                                }
-                            }
-                        }
-                    } else if (data.indexOf('X') === 0) {   // Extract wPos for RepRap (Repetier, Marlin, MK, RepRapFirmware)
-                        var pos;
-                        var startPos = data.search(/x:/i) + 2;
-                        if (startPos >= 2) {
-                            pos = data.substr(startPos, 4);
-                            if (xPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                xPos = parseFloat(pos).toFixed(config.posDecimals);
-                            }
-                        }
-                        var startPos = data.search(/y:/i) + 2;
-                        if (startPos >= 2) {
-                            pos = data.substr(startPos, 4);
-                            if (yPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                yPos = parseFloat(pos).toFixed(config.posDecimals);
-                            }
-                        }
-                        var startPos = data.search(/z:/i) + 2;
-                        if (startPos >= 2) {
-                            pos = data.substr(startPos, 4);
-                            if (zPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                zPos = parseFloat(pos).toFixed(config.posDecimals);
-                            }
-                        }
-                        var startPos = data.search(/e:/i) + 2;
-                        if (startPos >= 2) {
-                            pos = data.substr(startPos, 4);
-                            if (aPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                aPos = parseFloat(pos).toFixed(config.posDecimals);
-                            }
-                        }
-                        io.sockets.emit('wPos', {x: xPos, y: yPos, z: zPos, a: aPos});
-                        setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                        //writeLog('wPos: X:' + xPos + ' Y:' + yPos + ' Z:' + zPos + ' E:' + aPos, 3);
-                        if (firmware === 'reprapfirmware') {
-                            //reprapBufferSize++;
-                        }
-                        reprapWaitForPos = false;
-
-                    } else if (data.indexOf('Grbl') === 0) { // Check if it's Grbl
-                        firmware = 'grbl';
-                        var versionStart = data.indexOf(' ');
-                        fVersion = data.substr(versionStart, 4); // get version
-                        fDate = '';
-                        writeLog('GRBL detected (' + fVersion + ')', 1);
-                        io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                        // Start interval for status queries
-                        statusLoop = setInterval(function () {
-                            if (isConnected) {
-                                machineSend('?');
-                                //writeLog('Sent: ?', 2);
-                            }
-                        }, 250);
-                    } else if (data.indexOf('LPC176') >= 0) { // LPC1768 or LPC1769 should be Smoothie
-                        firmware = 'smoothie';
-                        //SMOOTHIE_RX_BUFFER_SIZE = 64;  // max. length of one command line
-                        var startPos = data.search(/version:/i) + 9;
-                        fVersion = data.substr(startPos).split(/,/, 1);
-                        startPos = data.search(/Build date:/i) + 12;
-                        fDate = new Date(data.substr(startPos).split(/,/, 1));
-                        var dateString = fDate.toDateString();
-                        writeLog('Smoothieware detected (' + fVersion + ', ' + dateString + ')', 1);
-                        io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                        // Start interval for status queries
-                        statusLoop = setInterval(function () {
-                            if (isConnected) {
-                                machineSend('?');
-                                //writeLog('Sent: ?', 2);
-                            }
-                        }, 250);
-                    } else if (data.indexOf('start') === 0) { // Check if it's RepRap
-                        machineSend('M115\n'); // Check if it's Repetier or MarlinKimbra
-                        reprapBufferSize--;
-                        writeLog('Sent: M115', 2);
-                    } else if (data.indexOf('FIRMWARE_NAME:Repetier') >= 0) { // Check if it's Repetier
-                        firmware = 'repetier';
-                        var startPos = data.search(/repetier_/i) + 9;
-                        fVersion = data.substr(startPos, 4); // get version
-                        fDate = '';
-                        writeLog('Repetier detected (' + fVersion + ')', 1);
-                        io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                        // Start interval for status queries
-                        statusLoop = setInterval(function () {
-                            if (isConnected) {
-                                if (!reprapWaitForPos && reprapBufferSize > 0) {
-                                    reprapWaitForPos = true;
-                                    machineSend('M114\n'); // query position
-                                    reprapBufferSize--;
-                                    writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                }
-                            }
-                        }, 250);
-                    } else if (data.indexOf('FIRMWARE_NAME:Marlin') >= 0) { // Check if it's MarlinKimbra
-                        firmware = 'marlin';
-                        var startPos = data.search(/marlin_/i) + 7;
-                        fVersion = data.substr(startPos, 5); // get version
-                        fDate = '';
-                        writeLog('Marlin detected (' + fVersion + ')', 1);
-                        io.sockets.emit('firmware', { firmware: firmware, version: fVersion, date: fDate });
-                        // Start interval for status queries
-                        statusLoop = setInterval(function () {
-                            if (isConnected) {
-                                if (!reprapWaitForPos && reprapBufferSize >= 0) {
-                                    reprapWaitForPos = true;
-                                    machineSend('M114\n'); // query position
-                                    reprapBufferSize--;
-                                    writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                }
-                            }
-                        }, 250);
-                    } else if (data.indexOf('FIRMWARE_NAME:MK') >= 0) { // Check if it's MarlinKimbra
-                        firmware = 'marlinkimbra';
-                        var startPos = data.search(/mk_/i) + 3;
-                        fVersion = data.substr(startPos, 5); // get version
-                        fDate = '';
-                        writeLog('MarlinKimbra detected (' + fVersion + ')', 1);
-                        io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                        // Start interval for status queries
-                        statusLoop = setInterval(function () {
-                            if (isConnected) {
-                                if (!reprapWaitForPos && reprapBufferSize >= 0) {
-                                    reprapWaitForPos = true;
-                                    machineSend('M114\n'); // query position
-                                    reprapBufferSize--;
-                                    writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                }
-                            }
-                        }, 250);
-                    } else if (data.indexOf('FIRMWARE_NAME: RepRapFirmware') >= 0) { // Check if it's RepRapFirmware
-                        firmware = 'reprapfirmware';
-                        var startPos = data.search(/firmware_version:/i) + 18;
-                        fVersion = data.substr(startPos, 7); // get version
-                        startPos = data.search(/firmware_date:/i) + 16;
-                        fDate = new Date(data.substr(startPos, 12));
-                        REPRAP_RX_BUFFER_SIZE = 5;
-                        reprapBufferSize = REPRAP_RX_BUFFER_SIZE;
-                        writeLog('RepRapFirmware detected (' + fVersion + ')', 1);
-                        io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                        // Start interval for status queries
-                        statusLoop = setInterval(function () {
-                            if (isConnected) {
-                                if (!reprapWaitForPos && reprapBufferSize > 0) {
-                                    reprapWaitForPos = true;
-                                    machineSend('M114\n'); // query position
-                                    reprapBufferSize--;
-                                    writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                }
-                            }
-                        }, 250);
-                    } else if (data.indexOf('{') === 0) { // JSON response (probably TinyG)
-                        try {
-                            var jsObject = JSON.parse(data);
-                        } catch(err) {
-                            jsonParseErrorLog(chalk.red('ERROR: ') + chalk.yellow('Received invalid JSON from firmware: ' + data), 1);
-                            var jsObject = "{}"
-                        }
-                        if (jsObject.hasOwnProperty('r')) {
-                            var footer = jsObject.f || (jsObject.r && jsObject.r.f);
-                            var responseText;
-                            if (footer !== undefined) {
-                                if (footer[1] === 108) {
-                                    responseText = util.format("TinyG reported a syntax error reading '%s': %d (based on %d bytes read)", JSON.stringify(jsObject.r), footer[1], footer[2]);
-                                    io.sockets.emit('data', responseText);
-                                    writeLog("Response: " + responseText + jsObject, 3);
-                                } else if (footer[1] === 20) {
-                                    responseText = util.format("TinyG reported an internal error reading '%s': %d (based on %d bytes read)", JSON.stringify(jsObject.r), footer[1], footer[2]);
-                                    io.sockets.emit('data', responseText);
-                                    writeLog("Response: " + responseText + jsObject, 3);
-                                } else if (footer[1] === 202) {
-                                    responseText = util.format("TinyG reported a TOO SHORT MOVE on line %d", jsObject.r.n);
-                                    io.sockets.emit('data', responseText);
-                                    writeLog("Response: " + responseText + jsObject, 3);
-                                } else if (footer[1] === 204) {
-                                    responseText = util.format("TinyG reported COMMAND REJECTED BY ALARM '%s'", JSON.stringify(jsObject.r));
-                                    io.sockets.emit('data', responseText);
-                                    writeLog("InAlarm: " + responseText + jsObject, 3);
-                                } else if (footer[1] !== 0) {
-                                    responseText = util.format("TinyG reported an error reading '%s': %d (based on %d bytes read)", JSON.stringify(jsObject.r), footer[1], footer[2]);
-                                    io.sockets.emit('data', responseText);
-                                    writeLog("Response: " + responseText + jsObject, 3);
-                                } else {
-                                    //io.sockets.emit('data', data);
-                                }
-                            }
-                            //writeLog('Response: ' + JSON.stringify(jsObject.r) + ', ' + footer, 3);
-                            jsObject = jsObject.r;
-
-                            tinygBufferSize++;
-                            blocked = false;
-                            send1Q();
-                        }
-                        if (jsObject.hasOwnProperty('sr')) {    // status report
-                            //writeLog('statusChanged ' + JSON.stringify(jsObject.sr), 3);
-                            var send = false;
-                            if (jsObject.sr.posx != null) {
-                                xPos = parseFloat(jsObject.sr.posx).toFixed(config.posDecimals);
-                                send = true;
-                            }
-                            if (jsObject.sr.posy != null) {
-                                yPos = parseFloat(jsObject.sr.posy).toFixed(config.posDecimals);
-                                send = true;
-                            }
-                            if (jsObject.sr.posz != null) {
-                                zPos = parseFloat(jsObject.sr.posz).toFixed(config.posDecimals);
-                                send = true;
-                            }
-                            if (jsObject.sr.posa != null) {
-                                aPos = parseFloat(jsObject.sr.posa).toFixed(config.posDecimals);
-                                send = true;
-                            }
-                            if (send) {
-                                io.sockets.emit('wPos', {x: xPos, y: yPos, z: zPos, a: aPos});
-                                setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                               //writeLog('wPos: ' + xPos + ', ' + yPos + ', ' + zPos + ', ' + aPos, 3);
-                            }
-                            if (jsObject.sr.stat) {
-                                var status = null;
-                                switch (jsObject.sr.stat) {
-                                    case 0:     // initializing
-                                        status = 'Init';
-                                        break;
-                                    case 1:     // ready
-                                        status = 'Idle';
-                                        break;
-                                    case 2:     // shutdown
-                                        status = 'Alarm';
-                                        break;
-                                    case 3:     // stop
-                                        status = 'Idle';
-                                        break;
-                                    case 4:     // end
-                                        status = 'Idle';
-                                        break;
-                                    case 5:     // run
-                                        status = 'Run';
-                                        break;
-                                    case 6:     // hold
-                                        status = 'Hold';
-                                        break;
-                                    case 7:     // probe cycle
-                                        status = 'Probe';
-                                        break;
-                                    case 8:     // running / cycling
-                                        status = 'Run';
-                                        break;
-                                    case 9:     // homing
-                                        status = 'Home';
-                                        break;
-                                }
-                                if (status) {
-                                    io.sockets.emit('data', '<' + status + ',>');
-                                    //writeLog('Status: ' + status, 3);
-                                }
-                            }
-                        }
-                        if (jsObject.hasOwnProperty('fb')) {    // firmware
-                            firmware = 'tinyg';
-                            fVersion = jsObject.fb;
-                            fDate = '';
-                            writeLog('TinyG detected (' + fVersion + ')', 1);
-                            io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                            // Start interval for status queries
-//                            statusLoop = setInterval(function () {
-//                                if (isConnected) {
-//                                    machineSend('{sr:n}\n');
-//                                    //writeLog('Sent: {"sr":null}', 2);
-//                                }
-//                            }, 250);
-                        }
-                        if (jsObject.hasOwnProperty('gc')) {
-                            writeLog('gcodeReceived ' + jsObject.r.gc, 3);
-                            io.sockets.emit('data', data);
-                        }
-                        if (jsObject.hasOwnProperty('rx')) {
-                            writeLog('rxReceived ' + jsObject.r.rx, 3);
-                            io.sockets.emit('data', data);
-                        }
-                        if (jsObject.hasOwnProperty('er')) {
-                            writeLog('errorReport ' + jsObject.er, 3);
-                            io.sockets.emit('data', data);
-                        }
-                        //io.sockets.emit('data', data);
-                    } else if (data.indexOf('ALARM') === 0) { //} || data.indexOf('HALTED') === 0) {
-                        switch (firmware) {
-                        case 'grbl':
-                            grblBufferSize.shift();
-                            var alarmCode = parseInt(data.split(':')[1]);
-                            writeLog('ALARM: ' + alarmCode + ' - ' + grblStrings.alarms(alarmCode));
-                            io.sockets.emit('data', 'ALARM: ' + alarmCode + ' - ' + grblStrings.alarms(alarmCode));
-                            break;
-                        case 'smoothie':
-                        case 'tinyg':
-                        case 'repetier':
-                        case 'marlinkimbra':
-                        case 'marlin':
-                        case 'reprapfirmware':
-                            io.sockets.emit('data', data);
-                            break;
-                        }
-                    } else if (data.indexOf('wait') === 0) { // Got wait from Repetier -> ignore
-                        // do nothing
-                    } else if (data.indexOf('Resend') === 0) { // Got resend from Repetier -> TODO: resend corresponding line!!!
-                        switch (firmware) {
-                        case 'repetier':
-                        case 'marlinkimbra':
-                        case 'marlin':
-                        case 'reprapfirmware':
-                            break;
-                        }
-                    } else if (data.indexOf('error') === 0) { // Error received -> stay blocked stops queue
-                        switch (firmware) {
-                        case 'grbl':
-                            grblBufferSize.shift();
-                            var errorCode = parseInt(data.split(':')[1]);
-                            writeLog('error: ' + errorCode + ' - ' + grblStrings.errors(errorCode));
-                            io.sockets.emit('data', 'error: ' + errorCode + ' - ' + grblStrings.errors(errorCode));
-                            break;
-                        case 'smoothie':
-                        case 'tinyg':
-                        case 'repetier':
-                        case 'marlinkimbra':
-                        case 'marlin':
-                        case 'reprapfirmware':
-                            io.sockets.emit('data', data);
-                            break;
-                        }
-                    } else if (data === ' ') {
-                        // nothing
-                    } else {
-                        io.sockets.emit('data', data);
-                    }
-                });
-                break;
-
-            case 'telnet':  // Only supported by smoothieware!
-                connectedIp = data[1];
-                telnetSocket = net.connect(23, connectedIp);
-                io.sockets.emit('connectStatus', 'opening:' + connectedIp);
-
-                // Telnet connection events -----------------------------------------------
-                telnetSocket.on('connect', function (prompt) {
-                    io.sockets.emit('activeIP', connectedIp);
-                    io.sockets.emit('connectStatus', 'opened:' + connectedIp);
-                    if (reset) {
-                        machineSend(String.fromCharCode(0x18)); // ctrl-x (reset firmware)
-                        writeLog('Sent: ctrl-x', 1);
-                    } else {
-                        machineSend('\n'); // this causes smoothie to send the welcome string
-                        writeLog('Sent: \\n', 1);
-                    }
-                    setTimeout(function () { //wait for controller to be ready
-                        if (!firmware) { // Grbl should be already detected
-                            machineSend('version\n'); // Check if it's Smoothieware?
-                            writeLog('Sent: version', 2);
-                            setTimeout(function () {  // Wait for Smoothie to answer
-                                if (!firmware) {     // If still not set
-                                    machineSend('{fb:n}\n'); // Check if it's TinyG
-                                    writeLog('Sent: {fb:n}', 2);
-                                    setTimeout(function () {  // Wait for TinyG to answer
-                                        if (!firmware) {     // If still not set
-                                            machineSend('M115\n'); // Check if it's RepRap
-                                            reprapBufferSize--;
-                                            writeLog('Sent: M115', 2);
-                                        }
-                                    }, config.tinygWaitTime * 1000);
-                                }
-                            }, config.smoothieWaitTime * 1000);
-                        }
-                    }, config.grblWaitTime * 1000);
-                    if (config.firmwareWaitTime > 0) {
-                        setTimeout(function () {
-                            // Close port if we don't detect supported firmware after 2s.
-                            if (!firmware) {
-                                writeLog('No supported firmware detected. Closing connection to ' + connectedTo, 1);
-                                io.sockets.emit('data', 'No supported firmware detected. Closing connection to ' + connectedTo);
-                                io.sockets.emit('connectStatus', 'closing:' + connectedTo);
-                                gcodeQueue.length = 0; // dump the queue
-                                grblBufferSize.length = 0; // dump bufferSizes
-                                tinygBufferSize = TINYG_RX_BUFFER_SIZE; // reset tinygBufferSize
-                                clearInterval(queueCounter);
-                                clearInterval(statusLoop);
-                                telnetSocket.destroy();
-                            }
-                        }, config.firmwareWaitTime * 1000);
-                    }
-
-                    writeLog(chalk.yellow('INFO: ') + chalk.blue('Telnet connected to ' + connectedIp), 1);
-                    isConnected = true;
-                    connectedTo = connectedIp;
-
-                    // Start interval for qCount messages to appSocket clients
-//                    queueCounter = setInterval(function () {
-//                        io.sockets.emit('qCount', gcodeQueue.length);
-//                    }, 500);
-                });
-
-                telnetSocket.on('timeout', function () {
-                    writeLog(chalk.yellow('WARN: ') + chalk.blue('Telnet timeout!'), 1);
-                    telnetSocket.end();
-                });
-
-                telnetSocket.on('close', function (e) {
-                    clearInterval(queueCounter);
-                    clearInterval(statusLoop);
-                    io.sockets.emit("connectStatus", 'closed:');
-                    io.sockets.emit("connectStatus", 'Connect');
-                    isConnected = false;
-                    connectedTo = false;
-                    firmware = false;
-                    paused = false;
-                    blocked = false;
-                    writeLog(chalk.yellow('INFO: ') + chalk.blue('Telnet connection closed'), 1);
-                });
-
-                telnetSocket.on('error', function (e) {
-                    io.sockets.emit("error", e.message);
-                    writeLog(chalk.red('ERROR: ') + 'Telnet error: ' + e.message, 1);
-                });
-
-                telnetSocket.on('data', function (response) {
-                    //var bytes = new Uint8Array(data);
-                    for (var i = 0; i < response.length; i++) {
-                        if (response[i] != 0x0d) {
-                            telnetBuffer += String.fromCharCode(response[i]);
-                        }
-                    }
-                    var responseArray;
-                    if (telnetBuffer.substr(-1) === '\n') {
-                        responseArray = telnetBuffer.split('\n');
-                        telnetBuffer = responseArray.pop();
-                    } else {
-                        responseArray = telnetBuffer.split('\n');
-                        telnetBuffer = '';
-                    }
-                    var data = '';
-                    while (responseArray.length > 0) {
-                        data = responseArray.shift();
-                        writeLog('Telnet: ' + data, 3);
-                        if (data.indexOf('ok') === 0) { // Got an OK so we are clear to send
-                            if (firmware === 'grbl') {
-                                grblBufferSize.shift();
-                            }
-                            if (firmware === 'repetier' || firmware === 'marlinkimbra' || firmware === 'marlin' || firmware === 'reprapfirmware') {
-                                reprapBufferSize++;
-                            }
-                            blocked = false;
-                            send1Q();
-                        } else if (data.indexOf('<') === 0) { // Got statusReport (Grbl & Smoothieware)
-                            var state = data.substring(1, data.search(/(,|\|)/));
-                            //appSocket.emit('runStatus', state);
-                            io.sockets.emit('data', data);
-                            // Extract wPos
-                            var startWPos = data.search(/wpos:/i) + 5;
-                            var wPos;
-                            if (startWPos > 5) {
-                                wPos = data.replace('>', '').substr(startWPos).split(/,|\|/, 4);
-                            }
-                            if (Array.isArray(wPos)) {
-                                var send = true;
-                                if (xPos !== parseFloat(wPos[0]).toFixed(config.posDecimals)) {
-                                    xPos = parseFloat(wPos[0]).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (yPos !== parseFloat(wPos[1]).toFixed(config.posDecimals)) {
-                                    yPos = parseFloat(wPos[1]).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (zPos !== parseFloat(wPos[2]).toFixed(config.posDecimals)) {
-                                    zPos = parseFloat(wPos[2]).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (aPos !== parseFloat(wPos[3]).toFixed(config.posDecimals)) {
-                                    aPos = parseFloat(wPos[3]).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (send) {
-                                    io.sockets.emit('wPos', {x: xPos, y: yPos, z: zPos, a: aPos});
-                                    setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                                }
-                            }
-                            // Extract mPos (for smoothieware only!)
-                            var startMPos = data.search(/mpos:/i) + 5;
-                            var mPos;
-                            if (startMPos > 5) {
-                                mPos = data.replace('>', '').substr(startMPos).split(/,|\|/, 4);
-                            }
-                            if (Array.isArray(mPos)) {
-                                var send = false;
-                                if (xOffset !== parseFloat(mPos[0] - xPos).toFixed(config.posDecimals)) {
-                                    xOffset = parseFloat(mPos[0] - xPos).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (yOffset !== parseFloat(mPos[1] - yPos).toFixed(config.posDecimals)) {
-                                    yOffset = parseFloat(mPos[1] - yPos).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (zOffset !== parseFloat(mPos[2] - zPos).toFixed(config.posDecimals)) {
-                                    zOffset = parseFloat(mPos[2] - zPos).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (aOffset !== parseFloat(mPos[3] - aPos).toFixed(config.posDecimals)) {
-                                    aOffset = parseFloat(mPos[3] - aPos).toFixed(config.posDecimals);
-                                    send = true;
-                                }
-                                if (send) {
-                                    io.sockets.emit('wOffset', {x: xOffset, y: yOffset, z: zOffset, a: aOffset});
-                                }
-                            }
-                            // Extract work offset (for Grbl > 1.1 only!)
-                            var startWCO = data.search(/wco:/i) + 4;
-                            var wco;
-                            if (startWCO > 4) {
-                                wco = data.replace('>', '').substr(startWCO).split(/,|\|/, 4);
-                            }
-                            if (Array.isArray(wco)) {
-                                xOffset = parseFloat(wco[0]).toFixed(config.posDecimals);
-                                yOffset = parseFloat(wco[1]).toFixed(config.posDecimals);
-                                zOffset = parseFloat(wco[2]).toFixed(config.posDecimals);
-                                aOffset = parseFloat(wco[3]).toFixed(config.posDecimals);
-                                if (send) {
-                                    io.sockets.emit('wOffset', {x: xOffset, y: yOffset, z: zOffset, a: aOffset});
-                                }
-                            }
-                            // Extract override values (for Grbl > v1.1 only!)
-                            var startOv = data.search(/ov:/i) + 3;
-                            if (startOv > 3) {
-                                var ov = data.replace('>', '').substr(startOv).split(/,|\|/, 3);
-                                if (Array.isArray(ov)) {
-                                    if (ov[0]) {
-                                        io.sockets.emit('feedOverride', ov[0]);
-                                    }
-                                    if (ov[1]) {
-                                        io.sockets.emit('rapidOverride', ov[1]);
-                                    }
-                                    if (ov[2]) {
-                                        io.sockets.emit('spindleOverride', ov[2]);
-                                    }
-                                }
-                            }
-                            // Extract realtime Feed and Spindle (for Grbl > v1.1 only!)
-                            var startFS = data.search(/FS:/i) + 3;
-                            if (startFS > 3) {
-                                var fs = data.replace('>', '').substr(startFS).split(/,|\|/, 2);
-                                if (Array.isArray(fs)) {
-                                    if (fs[0]) {
-                                        io.sockets.emit('realFeed', fs[0]);
-                                    }
-                                    if (fs[1]) {
-                                        io.sockets.emit('realSpindle', fs[1]);
-                                    }
-                                }
-                            }
-                        } else if (data.indexOf('X') === 0) {   // Extract wPos for Repetier, Marlin, MK, RepRapFirmware
-                            var pos;
-                            var startPos = data.search(/x:/i) + 2;
-                            if (startPos >= 2) {
-                                pos = data.substr(startPos, 4);
-                                if (xPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                    xPos = parseFloat(pos).toFixed(config.posDecimals);
-                                }
-                            }
-                            var startPos = data.search(/y:/i) + 2;
-                            if (startPos >= 2) {
-                                pos = data.substr(startPos, 4);
-                                if (yPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                    yPos = parseFloat(pos).toFixed(config.posDecimals);
-                                }
-                            }
-                            var startPos = data.search(/z:/i) + 2;
-                            if (startPos >= 2) {
-                                pos = data.substr(startPos, 4);
-                                if (zPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                    zPos = parseFloat(pos).toFixed(config.posDecimals);
-                                }
-                            }
-                            var startPos = data.search(/e:/i) + 2;
-                            if (startPos >= 2) {
-                                pos = data.substr(startPos, 4);
-                                if (aPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                    aPos = parseFloat(pos).toFixed(config.posDecimals);
-                                }
-                            }
-                            io.sockets.emit('wPos', {x: xPos, y: yPos, z: zPos, a: aPos});
-                            setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                            //writeLog('wPos: X:' + xPos + ' Y:' + yPos + ' Z:' + zPos + ' E:' + aPos, 3);
-                            reprapWaitForPos = false;
-                        } else if (data.indexOf('WCS:') >= 0) {
-                            //console.log('Telnet:', response);
-                            // IN: "last C: X:0.0000 Y:-0.0000 Z:0.0000 realtime WCS: X:0.0000 Y:0.0045 Z:0.0000 MCS: X:44.2000 Y:76.5125 Z:0.0000 APOS: X:44.2000 Y:76.5125 Z:0.0000 MP: X:44.2000 Y:76.5080 Z:0.0000 CMP: X:44.2000 Y:76.5080 Z:0.0000"
-                            // OUT: "<Run,MPos:49.5756,279.7644,-15.0000,WPos:0.0000,0.0000,0.0000>"
-                            var startPos = data.search(/wcs: /i) + 5;
-                            var wpos;
-                            if (startPos > 5) {
-                                wpos = data.substr(startPos).split(/:| /, 6);
-                            }
-                            if (Array.isArray(wpos)) {
-                                var wxpos = parseFloat(wpos[1]).toFixed(2);
-                                var wypos = parseFloat(wpos[3]).toFixed(2);
-                                var wzpos = parseFloat(wpos[5]).toFixed(2);
-                                var wapos = parseFloat(wpos[7]).toFixed(2);
-                                var wpos = wxpos + ',' + wypos + ',' + wzpos + ',' + wapos;
-                                writeLog('Telnet: ' + 'WPos:' + wpos, 1);
-                                io.sockets.emit('wPos', {x: wxpos, y: wypos, z: wzpos, a: wapos});
-                                setMpgWPos({x: wxpos, y: wypos, z: wzpos, a: wapos});
-                            }
-                        } else if (data.indexOf('MCS:') >= 0) {
-                            //console.log('Telnet:', response);
-                            // IN: "last C: X:0.0000 Y:-0.0000 Z:0.0000 realtime WCS: X:0.0000 Y:0.0045 Z:0.0000 MCS: X:44.2000 Y:76.5125 Z:0.0000 APOS: X:44.2000 Y:76.5125 Z:0.0000 MP: X:44.2000 Y:76.5080 Z:0.0000 CMP: X:44.2000 Y:76.5080 Z:0.0000"
-                            // OUT: "<Run,MPos:49.5756,279.7644,-15.0000,WPos:0.0000,0.0000,0.0000>"
-                            var startPos = data.search(/mcs: /i) + 5;
-                            var mpos;
-                            if (startPos > 5) {
-                                mpos = data.substr(startPos).split(/:| /, 6);
-                            }
-                            if (Array.isArray(wpos)) {
-                                var mxpos = parseFloat(mpos[1]).toFixed(2);
-                                var mypos = parseFloat(mpos[3]).toFixed(2);
-                                var mzpos = parseFloat(mpos[5]).toFixed(2);
-                                var mapos = parseFloat(mpos[7]).toFixed(2);
-                                var mpos = mxpos + ',' + mypos + ',' + mzpos + ',' + mapos;
-                                writeLog('Telnet: ' + 'MPos:' + mpos, 1);
-                                io.sockets.emit('mPos', {x: mxpos, y: mypos, z: mzpos, a: mapos});
-                                setMpgMPos({x: mxpos, y: mypos, z: mzpos, a: mapos});
-                            }
-                        } else if (data.indexOf('Grbl') === 0) { // Check if it's Grbl (or GrblHAL)
-                            firmware = 'grbl';
-                            var versionStart = data.indexOf(' ');
-                            fVersion = data.substr(versionStart, 4); // get version (works for both Grbl and GrblHAL)
-                            fDate = '';
-                            writeLog('GRBL detected (' + fVersion + ')', 1);
-                            io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                            // Start interval for status queries
-                            statusLoop = setInterval(function () {
-                                if (isConnected) {
-                                    machineSend('?');
-                                    //writeLog('Sent: ?', 2);
-                                }
-                            }, 250);
-                        } else if (data.indexOf('LPC176') >= 0) { // LPC1768 or LPC1769 should be Smoothie
-                            firmware = 'smoothie';
-                            //SMOOTHIE_RX_BUFFER_SIZE = 64;  // max. length of one command line
-                            var startPos = data.search(/version:/i) + 9;
-                            fVersion = data.substr(startPos).split(/,/, 1);
-                            startPos = data.search(/Build date:/i) + 12;
-                            fDate = new Date(data.substr(startPos).split(/,/, 1));
-                            var dateString = fDate.toDateString();
-                            writeLog('Smoothieware detected (' + fVersion + ', ' + dateString + ')', 1);
-                            io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                            // Start interval for status queries
-                            statusLoop = setInterval(function () {
-                                if (isConnected) {
-                                    machineSend('get status\n');
-                                }
-                            }, 250);
-                        } else if (data.indexOf('start') === 0) { // Check if it's RepRap
-                            machineSend('M115\n'); // Check if it's Repetier or Marlin(Kimbra)
-                            reprapBufferSize--;
-                            writeLog('Sent: M115', 2);
-                        } else if (data.indexOf('FIRMWARE_NAME:Repetier') >= 0) { // Check if it's Repetier
-                            firmware = 'repetier';
-                            var startPos = data.search(/repetier_/i) + 9;
-                            fVersion = data.substr(startPos, 4); // get version
-                            fDate = '';
-                            writeLog('Repetier detected (' + fVersion + ')', 1);
-                            io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                            // Start interval for status queries
-                            statusLoop = setInterval(function () {
-                                if (isConnected) {
-                                    if (!reprapWaitForPos && reprapBufferSize > 0) {
-                                        reprapWaitForPos = true;
-                                        machineSend('M114\n'); // query position
-                                        reprapBufferSize--;
-                                        writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                    }
-                                }
-                            }, 250);
-                        } else if (data.indexOf('FIRMWARE_NAME:MK') >= 0) { // Check if it's MarlinKimbra
-                            firmware = 'marlinkimbra';
-                            var startPos = data.search(/mk_/i) + 3;
-                            fVersion = data.substr(startPos, 5); // get version
-                            fDate = '';
-                            writeLog('MarlinKimbra detected (' + fVersion + ')', 1);
-                            io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                            // Start interval for status queries
-                            statusLoop = setInterval(function () {
-                                if (isConnected) {
-                                    if (!reprapWaitForPos && reprapBufferSize > 0) {
-                                        reprapWaitForPos = true;
-                                        machineSend('M114\n'); // query position
-                                        reprapBufferSize--;
-                                        writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                    }
-                                }
-                            }, 250);
-                        } else if (data.indexOf('FIRMWARE_NAME:Marlin') >= 0) { // Check if it's Marlin
-                            firmware = 'marlin';
-                            var startPos = data.search(/marlin_/i) + 7;
-                            fVersion = data.substr(startPos, 5); // get version
-                            fDate = '';
-                            writeLog('Marlin detected (' + fVersion + ')', 1);
-                            io.sockets.emit('firmware', { firmware: firmware, version: fVersion, date: fDate });
-                            // Start interval for status queries
-                            statusLoop = setInterval(function () {
-                                if (isConnected) {
-                                    if (!reprapWaitForPos && reprapBufferSize >= 0) {
-                                        reprapWaitForPos = true;
-                                        machineSend('M114\n'); // query position
-                                        reprapBufferSize--;
-                                        writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                    }
-                                }
-                            }, 250);
-                        } else if (data.indexOf('FIRMWARE_NAME: RepRapFirmware') >= 0) { // Check if it's RepRapFirmware
-                            firmware = 'reprapfirmware';
-                            var startPos = data.search(/firmware_version:/i) + 18;
-                            fVersion = data.substr(startPos, 7); // get version
-                            startPos = data.search(/firmware_date:/i) + 16;
-                            fDate = new Date(data.substr(startPos, 12));
-                            REPRAP_RX_BUFFER_SIZE = 5;
-                            reprapBufferSize = REPRAP_RX_BUFFER_SIZE;
-                            writeLog('RepRapFirmware detected (' + fVersion + ')', 1);
-                            io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                            // Start interval for status queries
-                            statusLoop = setInterval(function () {
-                                if (isConnected) {
-                                    if (!reprapWaitForPos && reprapBufferSize >= 0) {
-                                        reprapWaitForPos = true;
-                                        machineSend('M114\n'); // query position
-                                        reprapBufferSize--;
-                                        writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                    }
-                                }
-                            }, 250);
-                        } else if (data.indexOf('ALARM') === 0) { //} || data.indexOf('HALTED') === 0) {
-                            switch (firmware) {
-                            case 'grbl':
-                                var alarmCode = parseInt(data.split(':')[1]);
-                                writeLog('ALARM: ' + alarmCode + ' - ' + grblStrings.alarms(alarmCode));
-                                io.sockets.emit('data', 'ALARM: ' + alarmCode + ' - ' + grblStrings.alarms(alarmCode));
-                                break;
-                            case 'smoothie':
-                            case 'tinyg':
-                            case 'repetier':
-                            case 'marlinkimbra':
-                            case 'marlin':
-                            case 'reprapfirmware':
-                                io.sockets.emit('data', data);
-                                break;
-                            }
-                        } else if (data.indexOf('wait') === 0) { // Got wait from Repetier -> ignore
-                            // do nothing
-                        } else if (data.indexOf('Resend') === 0) { // Got resend from Repetier -> TODO: resend corresponding line!!!
-                            switch (firmware) {
-                            case 'repetier':
-                            case 'marlinkimbra':
-                            case 'marlin':
-                            case 'reprapfirmware':
-                                break;
-                            }
-                        } else if (data.indexOf('error') === 0) { // Error received -> stay blocked stops queue
-                            switch (firmware) {
-                            case 'grbl':
-                                grblBufferSize.shift();
-                                var errorCode = parseInt(data.split(':')[1]);
-                                writeLog('error: ' + errorCode + ' - ' + grblStrings.errors(errorCode));
-                                io.sockets.emit('data', 'error: ' + errorCode + ' - ' + grblStrings.errors(errorCode));
-                                break;
-                            case 'smoothie':
-                            case 'tinyg':
-                            case 'repetier':
-                            case 'marlinkimbra':
-                            case 'marlin':
-                            case 'reprapfirmware':
-                                io.sockets.emit('data', data);
-                                break;
-                            }
-                        //} else if (data.indexOf('last C') === 0) {
-                        //} else if (data.indexOf('WPos') === 0) {
-                        //} else if (data.indexOf('APOS') === 0) {
-                        //} else if (data.indexOf('MP') === 0) {
-                        //} else if (data.indexOf('CMP') === 0) {
-                        } else {
-                            io.sockets.emit('data', data);
-                        }
-                    }
-                });
-                break;
-
-            case 'esp8266':
-                connectedIp = data[1];
-                espSocket = new WebSocket('ws://'+connectedIp+'/', {
-                    protocolVersion: 13,
-                }); // connect to ESP websocket
-
-                io.sockets.emit('connectStatus', 'opening:' + connectedIp);
-
-                // ESP socket events -----------------------------------------------
-                espSocket.on('open', function (e) {
-                    io.sockets.emit('activeIP', connectedIp);
-                    io.sockets.emit('connectStatus', 'opened:' + connectedIp);
-                    if (reset) {
-                        machineSend(String.fromCharCode(0x18)); // ctrl-x (reset firmware)
-                        writeLog('Sent: ctrl-x', 1);
-                    } else {
-                        machineSend('\n'); // this causes smoothie to send the welcome string
-                        writeLog('Sent: \\n', 1);
-                    }
-                    setTimeout(function () { //wait for controller to be ready
-                        if (!firmware) { // Grbl should be already detected
-                            machineSend('version\n'); // Check if it's Smoothieware?
-                            writeLog('Sent: version', 2);
-                            setTimeout(function () {  // Wait for Smoothie to answer
-                                if (!firmware) {     // If still not set
-                                    machineSend('{fb:n}\n'); // Check if it's TinyG
-                                    writeLog('Sent: {fb:n}', 2);
-                                    setTimeout(function () {  // Wait for TinyG to answer
-                                        if (!firmware) {     // If still not set
-                                            machineSend('M115\n'); // Check if it's RepRap Printers
-                                            reprapBufferSize--;
-                                            writeLog('Sent: M115', 2);
-                                        }
-                                    }, config.tinygWaitTime * 1000);
-                                }
-                            }, config.smoothieWaitTime * 1000);
-                        }
-                    }, config.grblWaitTime * 1000);
-                    if (config.firmwareWaitTime > 0) {
-                        setTimeout(function () {
-                            // Close port if we don't detect supported firmware after 2s.
-                            if (!firmware) {
-                                writeLog('No supported firmware detected. Closing connection to ' + connectedTo, 1);
-                                io.sockets.emit('data', 'No supported firmware detected. Closing connection to ' + connectedTo);
-                                io.sockets.emit('connectStatus', 'closing:' + connectedTo);
-                                gcodeQueue.length = 0; // dump the queue
-                                grblBufferSize.length = 0; // dump bufferSizes
-                                tinygBufferSize = TINYG_RX_BUFFER_SIZE; // reset tinygBufferSize
-                                reprapBufferSize = REPRAP_RX_BUFFER_SIZE; // reset reprapBufferSize
-                                reprapWaitForPos = false;
-                                clearInterval(queueCounter);
-                                clearInterval(statusLoop);
-                                espSocket.close();
-                            }
-                        }, config.firmwareWaitTime * 1000);
-                    }
-
-                    writeLog(chalk.yellow('INFO: ') + chalk.blue('ESP connected @ ' + connectedIp), 1);
-                    isConnected = true;
-                    connectedTo = connectedIp;
-                    //machineSend(String.fromCharCode(0x18));
-                });
-
-                espSocket.on('close', function (e) {
-                    clearInterval(queueCounter);
-                    clearInterval(statusLoop);
-                    io.sockets.emit("connectStatus", 'closed:');
-                    io.sockets.emit("connectStatus", 'Connect');
-                    isConnected = false;
-                    connectedTo = false;
-                    firmware = false;
-                    paused = false;
-                    blocked = false;
-                    writeLog(chalk.yellow('INFO: ') + chalk.blue('ESP connection closed'), 1);
-                });
-
-                espSocket.on('error', function (e) {
-                    io.sockets.emit('error', e.message);
-                    io.sockets.emit('connectStatus', 'closed:');
-                    io.sockets.emit('connectStatus', 'Connect');
-                    writeLog(chalk.red('ESP ERROR: ') + chalk.blue(e.message), 1);
-                });
-
-                espSocket.on('message', function (msg) {
-                    espBuffer += msg;
-                    var split = espBuffer.split(/\n/);
-                    espBuffer = split.pop();
-                    for (var i = 0; i < split.length; i++) {
-                        var data = split[i];
-                        if (data.length > 0) {
-                            writeLog('Recv: ' + data, 3);
-                            if (data.indexOf('ok') === 0) { // Got an OK so we are clear to send
-                                if (firmware === 'grbl') {
-                                    grblBufferSize.shift();
-                                }
-                                if (firmware === 'repetier' || firmware === 'marlinkimbra' || firmware === 'marlin' || firmware === 'reprapfirmware') {
-                                    reprapBufferSize++;
-                                }
-                                blocked = false;
-                                send1Q();
-                            } else if (data.indexOf('<') === 0) { // Got statusReport (Grbl & Smoothieware)
-                                var state = data.substring(1, data.search(/(,|\|)/));
-                                //appSocket.emit('runStatus', state);
-                                io.sockets.emit('data', data);
-                                // Extract wPos
-                                var startWPos = data.search(/wpos:/i) + 5;
-                                var wPos;
-                                if (startWPos > 5) {
-                                    wPos = data.replace('>', '').substr(startWPos).split(/,|\|/, 4);
-                                }
-                                if (Array.isArray(wPos)) {
-                                    var send = true;
-                                    if (xPos !== parseFloat(wPos[0]).toFixed(config.posDecimals)) {
-                                        xPos = parseFloat(wPos[0]).toFixed(config.posDecimals);
-                                        send = true;
-                                    }
-                                    if (yPos !== parseFloat(wPos[1]).toFixed(config.posDecimals)) {
-                                        yPos = parseFloat(wPos[1]).toFixed(config.posDecimals);
-                                        send = true;
-                                    }
-                                    if (zPos !== parseFloat(wPos[2]).toFixed(config.posDecimals)) {
-                                        zPos = parseFloat(wPos[2]).toFixed(config.posDecimals);
-                                        send = true;
-                                    }
-                                    if (aPos !== parseFloat(wPos[3]).toFixed(config.posDecimals)) {
-                                        aPos = parseFloat(wPos[3]).toFixed(config.posDecimals);
-                                        send = true;
-                                    }
-                                    if (send) {
-                                        io.sockets.emit('wPos', {x: xPos, y: yPos, z: zPos, a: aPos});
-                                        setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                                    }
-                                }
-                                // Extract mPos (for smoothieware only!)
-                                var startMPos = data.search(/mpos:/i) + 5;
-                                var mPos;
-                                if (startMPos > 5) {
-                                    mPos = data.replace('>', '').substr(startMPos).split(/,|\|/, 4);
-                                }
-                                if (Array.isArray(mPos)) {
-                                    var send = false;
-                                    if (xOffset !== parseFloat(mPos[0] - xPos).toFixed(config.posDecimals)) {
-                                        xOffset = parseFloat(mPos[0] - xPos).toFixed(config.posDecimals);
-                                        send = true;
-                                    }
-                                    if (yOffset !== parseFloat(mPos[1] - yPos).toFixed(config.posDecimals)) {
-                                        yOffset = parseFloat(mPos[1] - yPos).toFixed(config.posDecimals);
-                                        send = true;
-                                    }
-                                    if (zOffset !== parseFloat(mPos[2] - zPos).toFixed(config.posDecimals)) {
-                                        zOffset = parseFloat(mPos[2] - zPos).toFixed(config.posDecimals);
-                                        send = true;
-                                    }
-                                    if (aOffset !== parseFloat(mPos[3] - aPos).toFixed(config.posDecimals)) {
-                                        aOffset = parseFloat(mPos[3] - aPos).toFixed(config.posDecimals);
-                                        send = true;
-                                    }
-                                    if (send) {
-                                        io.sockets.emit('wOffset', {x: xOffset, y: yOffset, z: zOffset, a: aOffset});
-                                    }
-                                }
-                                // Extract work offset (for Grbl > 1.1 only!)
-                                var startWCO = data.search(/wco:/i) + 4;
-                                var wco;
-                                if (startWCO > 4) {
-                                    wco = data.replace('>', '').substr(startWCO).split(/,|\|/, 4);
-                                }
-                                if (Array.isArray(wco)) {
-                                    xOffset = parseFloat(wco[0]).toFixed(config.posDecimals);
-                                    yOffset = parseFloat(wco[1]).toFixed(config.posDecimals);
-                                    zOffset = parseFloat(wco[2]).toFixed(config.posDecimals);
-                                    aOffset = parseFloat(wco[3]).toFixed(config.posDecimals);
-                                    if (send) {
-                                        io.sockets.emit('wOffset', {x: xOffset, y: yOffset, z: zOffset, a: aOffset});
-                                    }
-                                }
-                                // Extract override values (for Grbl > v1.1 only!)
-                                var startOv = data.search(/ov:/i) + 3;
-                                if (startOv > 3) {
-                                    var ov = data.replace('>', '').substr(startOv).split(/,|\|/, 3);
-                                    if (Array.isArray(ov)) {
-                                        if (ov[0]) {
-                                            io.sockets.emit('feedOverride', ov[0]);
-                                        }
-                                        if (ov[1]) {
-                                            io.sockets.emit('rapidOverride', ov[1]);
-                                        }
-                                        if (ov[2]) {
-                                            io.sockets.emit('spindleOverride', ov[2]);
-                                        }
-                                    }
-                                }
-                                // Extract realtime Feed and Spindle (for Grbl > v1.1 only!)
-                                var startFS = data.search(/FS:/i) + 3;
-                                if (startFS > 3) {
-                                    var fs = data.replace('>', '').substr(startFS).split(/,|\|/, 2);
-                                    if (Array.isArray(fs)) {
-                                        if (fs[0]) {
-                                            io.sockets.emit('realFeed', fs[0]);
-                                        }
-                                        if (fs[1]) {
-                                            io.sockets.emit('realSpindle', fs[1]);
-                                        }
-                                    }
-                                }
-                            } else if (data.indexOf('X') === 0) {   // Extract wPos for RepRap Printers
-                                var pos;
-                                var startPos = data.search(/x:/i) + 2;
-                                if (startPos >= 2) {
-                                    pos = data.substr(startPos, 4);
-                                    if (xPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                        xPos = parseFloat(pos).toFixed(config.posDecimals);
-                                    }
-                                }
-                                var startPos = data.search(/y:/i) + 2;
-                                if (startPos >= 2) {
-                                    pos = data.substr(startPos, 4);
-                                    if (yPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                        yPos = parseFloat(pos).toFixed(config.posDecimals);
-                                    }
-                                }
-                                var startPos = data.search(/z:/i) + 2;
-                                if (startPos >= 2) {
-                                    pos = data.substr(startPos, 4);
-                                    if (zPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                        zPos = parseFloat(pos).toFixed(config.posDecimals);
-                                    }
-                                }
-                                var startPos = data.search(/e:/i) + 2;
-                                if (startPos >= 2) {
-                                    pos = data.substr(startPos, 4);
-                                    if (aPos !== parseFloat(pos).toFixed(config.posDecimals)) {
-                                        aPos = parseFloat(pos).toFixed(config.posDecimals);
-                                    }
-                                }
-                                io.sockets.emit('wPos', {x: xPos, y: yPos, z: zPos, a: aPos});
-                                setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                                //writeLog('wPos: X:' + xPos + ' Y:' + yPos + ' Z:' + zPos + ' E:' + aPos, 3);
-                                reprapWaitForPos = false;
-                            } else if (data.indexOf('Grbl') === 0) { // Check if it's Grbl (or GrblHAL)
-                                firmware = 'grbl';
-                                var versionStart = data.indexOf(' ');
-                                fVersion = data.substr(versionStart, 4); // get version (works for both Grbl and GrblHAL)
-                                fDate = '';
-                                writeLog('GRBL detected (' + fVersion + ')', 1);
-                                io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                                // Start interval for status queries
-                                statusLoop = setInterval(function () {
-                                    if (isConnected) {
-                                        machineSend('?');
-                                    }
-                                }, 250);
-                            } else if (data.indexOf('Smoothie') >= 0) { // Check if we got smoothie welcome message
-                                firmware = 'smoothie';
-                                writeLog('Smoothieware detected, asking for version', 2);
-                            } else if (data.indexOf('LPC176') >= 0) { // LPC1768 or LPC1769 should be Smoothie
-                                firmware = 'smoothie';
-                                //SMOOTHIE_RX_BUFFER_SIZE = 64;  // max. length of one command line
-                                var startPos = data.search(/version:/i) + 9;
-                                fVersion = data.substr(startPos).split(/,/, 1);
-                                startPos = data.search(/Build date:/i) + 12;
-                                fDate = new Date(data.substr(startPos).split(/,/, 1));
-                                var dateString = fDate.toDateString();
-                                writeLog('Smoothieware detected (' + fVersion + ', ' + dateString + ')', 1);
-                                io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                                // Start interval for status queries
-                                statusLoop = setInterval(function () {
-                                    if (isConnected) {
-                                        machineSend('?');
-                                    }
-                                }, 250);
-                            } else if (data.indexOf('start') === 0) { // Check if it's RepRap
-                                machineSend('M115\n'); // Check if it's Repetier or MarlinKimbra
-                                reprapBufferSize--;
-                                writeLog('Sent: M115', 2);
-                            } else if (data.indexOf('FIRMWARE_NAME:Repetier') >= 0) { // Check if it's Repetier
-                                firmware = 'repetier';
-                                var startPos = data.search(/repetier_/i) + 9;
-                                fVersion = data.substr(startPos, 4); // get version
-                                fDate = '';
-                                writeLog('Repetier detected (' + fVersion + ')', 1);
-                                io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                                // Start interval for status queries
-                                statusLoop = setInterval(function () {
-                                    if (isConnected) {
-                                        if (!reprapWaitForPos && reprapBufferSize > 0) {
-                                            reprapWaitForPos = true;
-                                            machineSend('M114\n'); // query position
-                                            reprapBufferSize--;
-                                            writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                        }
-                                    }
-                                }, 250);
-                            } else if (data.indexOf('FIRMWARE_NAME:MK') >= 0) { // Check if it's MarlinKimbra
-                                firmware = 'marlinkimbra';
-                                var startPos = data.search(/mk_/i) + 3;
-                                fVersion = data.substr(startPos, 5); // get version
-                                fDate = '';
-                                writeLog('MarlinKimbra detected (' + fVersion + ')', 1);
-                                io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                                // Start interval for status queries
-                                statusLoop = setInterval(function () {
-                                    if (isConnected) {
-                                        if (!reprapWaitForPos && reprapBufferSize > 0) {
-                                            reprapWaitForPos = true;
-                                            machineSend('M114\n'); // query position
-                                            reprapBufferSize--;
-                                            writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                        }
-                                    }
-                                }, 250);
-                            } else if (data.indexOf('FIRMWARE_NAME:Marlin') >= 0) { // Check if it's MarlinKimbra
-                                firmware = 'marlin';
-                                var startPos = data.search(/marlin_/i) + 7;
-                                fVersion = data.substr(startPos, 5); // get version
-                                fDate = '';
-                                writeLog('Marlin detected (' + fVersion + ')', 1);
-                                io.sockets.emit('firmware', { firmware: firmware, version: fVersion, date: fDate });
-                                // Start interval for status queries
-                                statusLoop = setInterval(function () {
-                                    if (isConnected) {
-                                        if (!reprapWaitForPos && reprapBufferSize >= 0) {
-                                            reprapWaitForPos = true;
-                                            machineSend('M114\n'); // query position
-                                            reprapBufferSize--;
-                                            writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                        }
-                                    }
-                                }, 250);
-                            }else if (data.indexOf('FIRMWARE_NAME: RepRapFirmware') >= 0) { // Check if it's RepRapFirmware
-                                firmware = 'reprapfirmware';
-                                var startPos = data.search(/firmware_version:/i) + 17;
-                                fVersion = data.substr(startPos, 5); // get version
-                                startPos = data.search(/firmware_date:/i) + 15;
-                                fDate = new Date(data.substr(startPos, 10));
-                                writeLog('RepRapFirmware detected (' + fVersion + ')', 1);
-                                io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                                // Start interval for status queries
-                                statusLoop = setInterval(function () {
-                                    if (isConnected) {
-                                        if (!reprapWaitForPos && reprapBufferSize >= 0) {
-                                            reprapWaitForPos = true;
-                                            machineSend('M114\n'); // query position
-                                            reprapBufferSize--;
-                                            writeLog('Sent: M114 (B' + reprapBufferSize + ')', 2);
-                                        }
-                                    }
-                                }, 250);
-                            } else if (data.indexOf('{') === 0) { // JSON response (probably TinyG)
-                                try {
-                                    var jsObject = JSON.parse(data);
-                                } catch(err) {
-                                    jsonParseErrorLog(chalk.red('ERROR: ') + chalk.yellow('Received invalid JSON from firmware: ' + data), 1);
-                                    var jsObject = "{}"
-                                }
-                                if (jsObject.hasOwnProperty('r')) {
-                                    var footer = jsObject.f || (jsObject.r && jsObject.r.f);
-                                    if (footer !== undefined) {
-                                        if (footer[1] === 108) {
-                                            writeLog(
-                                                "Response: " +
-                                                util.format("TinyG reported a syntax error reading '%s': %d (based on %d bytes read)", JSON.stringify(jsObject.r), footer[1], footer[2]) +
-                                                jsObject, 3
-                                            );
-                                        } else if (footer[1] === 20) {
-                                            writeLog(
-                                                "Response: " +
-                                                util.format("TinyG reported an internal error reading '%s': %d (based on %d bytes read)", JSON.stringify(jsObject.r), footer[1], footer[2]) +
-                                                jsObject, 3
-                                            );
-                                        } else if (footer[1] === 202) {
-                                            writeLog(
-                                                "Response: " +
-                                                util.format("TinyG reported a TOO SHORT MOVE on line %d", jsObject.r.n) +
-                                                jsObject, 3
-                                            );
-                                        } else if (footer[1] === 204) {
-                                            writeLog(
-                                                "InAlarm: " +
-                                                util.format("TinyG reported COMMAND REJECTED BY ALARM '%s'", JSON.stringify(jsObject.r)) +
-                                                jsObject, 3
-                                            );
-                                        } else if (footer[1] !== 0) {
-                                            writeLog(
-                                                "Response: " +
-                                                util.format("TinyG reported an error reading '%s': %d (based on %d bytes read)", JSON.stringify(jsObject.r), footer[1], footer[2]) +
-                                                jsObject, 3
-                                            );
-                                        }
-                                    }
-
-                                    writeLog('Response: ' + jsObject.r + footer, 3);
-
-                                    jsObject = jsObject.r;
-
-                                    tinygBufferSize++;
-                                    blocked = false;
-                                    send1Q();
-                                }
-
-                                if (jsObject.hasOwnProperty('er')) {
-                                    writeLog('errorReport ' + jsObject.er, 3);
-                                }
-                                if (jsObject.hasOwnProperty('sr')) {
-                                    writeLog('statusChanged ' + jsObject.sr, 3);
-                                    if (jsObject.sr.posx) {
-                                        xPos = parseFloat(jsObject.sr.posx).toFixed(4);
-                                    }
-                                    if (jsObject.sr.posy) {
-                                        yPos = parseFloat(jsObject.sr.posy).toFixed(4);
-                                    }
-                                    if (jsObject.sr.posz) {
-                                        zPos = parseFloat(jsObject.sr.posz).toFixed(4);
-                                    }
-                                    if (jsObject.sr.posa) {
-                                        aPos = parseFloat(jsObject.sr.posa).toFixed(4);
-                                    }
-                                    io.sockets.emit('wPos', xPos + ',' + yPos + ',' + zPos + ',' + aPos);
-                                    setMpgWPos({x: xPos, y: yPos, z: zPos, a: aPos});
-                                }
-                                if (jsObject.hasOwnProperty('gc')) {
-                                    writeLog('gcodeReceived ' + jsObject.gc, 3);
-                                }
-                                if (jsObject.hasOwnProperty('rx')) {
-                                    writeLog('rxReceived ' + jsObject.rx, 3);
-                                }
-                                if (jsObject.hasOwnProperty('fb')) { // TinyG detected
-                                    firmware = 'tinyg';
-                                    fVersion = jsObject.fb;
-                                    fDate = '';
-                                    writeLog('TinyG detected (' + fVersion + ')', 1);
-                                    io.sockets.emit('firmware', {firmware: firmware, version: fVersion, date: fDate});
-                                    // Start interval for status queries
-                                    statusLoop = setInterval(function () {
-                                        if (isConnected) {
-                                            machineSend('{"sr":null}\n');
-                                            writeLog('Sent: {"sr":null}', 2);
-                                        }
-                                    }, 250);
-                                }
-                            } else if (data.indexOf('ALARM') === 0) { //} || data.indexOf('HALTED') === 0) {
-                                switch (firmware) {
-                                case 'grbl':
-                                    var alarmCode = parseInt(data.split(':')[1]);
-                                    writeLog('ALARM: ' + alarmCode + ' - ' + grblStrings.alarms(alarmCode));
-                                    io.sockets.emit('data', 'ALARM: ' + alarmCode + ' - ' + grblStrings.alarms(alarmCode));
-                                    break;
-                                case 'smoothie':
-                                case 'tinyg':
-                                case 'repetier':
-                                case 'marlinkimbra':
-                                case 'marlin':
-                                case 'reprapfirmware':
-                                    io.sockets.emit('data', data);
-                                    break;
-                                }
-                            } else if (data.indexOf('wait') === 0) { // Got wait from Repetier -> ignore
-                                // do nothing
-                            } else if (data.indexOf('Resend') === 0) { // Got resend from Repetier -> TODO: resend corresponding line!!!
-                                switch (firmware) {
-                                case 'repetier':
-                                case 'marlinkimbra':
-                                case 'marlin':
-                                case 'reprapfirmware':
-                                    break;
-                                }
-                            } else if (data.indexOf('error') === 0) { // Error received -> stay blocked stops queue
-                                switch (firmware) {
-                                case 'grbl':
-                                    grblBufferSize.shift();
-                                    var errorCode = parseInt(data.split(':')[1]);
-                                    writeLog('error: ' + errorCode + ' - ' + grblStrings.errors(errorCode));
-                                    io.sockets.emit('data', 'error: ' + errorCode + ' - ' + grblStrings.errors(errorCode));
-                                    break;
-                                case 'smoothie':
-                                case 'tinyg':
-                                case 'repetier':
-                                case 'marlinkimbra':
-                                case 'marlin':
-                                case 'reprapfirmware':
-                                    io.sockets.emit('data', data);
-                                    break;
-                                }
-                            } else {
-                                io.sockets.emit('data', data);
-                            }
-                        }
-                    }
-                });
-                break;
-            }
-        } else {
-            writeLog(chalk.yellow('INFO: ') + chalk.blue('connectTo called but already connected via ' + connectionType + ' — ignoring'), 1);
-            switch (connectionType) {
-            case 'usb':
-                io.sockets.emit("connectStatus", 'opened:' + port.path);
-                break;
-            case 'telnet':
-                io.sockets.emit("connectStatus", 'opened:' + connectedIp);
-                break;
-            case 'esp8266':
-                io.sockets.emit("connectStatus", 'opened:' + connectedIp);
-                break;
-            }
-        }
-    });
-
-    appSocket.on('runJob', function (data) {
-        runJob(data);
-    });
-
-    appSocket.on('runMacro', function (data) {
-        runMacro(data);
-    });
-
-    appSocket.on('runCommand', function (data) {
-        runCommand(data);
-    });
+    function enqueue(data, job = false) {
+        if (connection.connected) queue.enqueue(data, job, appSocket.handshake.address);
+        else disconnected();
+    }
+    appSocket.on('runJob', data => enqueue(data, true));
+    appSocket.on('runMacro', runMacro);
+    appSocket.on('runCommand', data => enqueue(data));
 
     appSocket.on('jog', function (data) {
         data = data.split(',');
@@ -2066,13 +367,13 @@ io.sockets.on('connection', function (appSocket) {
         jog({dir: dir, dist: dist, feed: feed});
     });
 
-    appSocket.on('jogTo', function (data) {     
+    appSocket.on('jogTo', function (data) {
         jogTo(data);
     });
 
     appSocket.on('jogCancel', function () {
         writeLog(chalk.red('Jog Cancel'), 1);
-        if (isConnected) {
+        if (connection.connected) {
             writeLog('Jog canceled and queue cleared', 1);
             switch (firmware) {
                 case 'grbl':
@@ -2097,7 +398,7 @@ io.sockets.on('connection', function (appSocket) {
                 case 'marlinkimbra':
                 case 'reprapfirmware':
                     // Marlin/RepRap have no true jog cancel; stop the queue on our side
-                    gcodeQueue = [];
+                    queue.clear();
                     writeLog('Jog queue cleared (no real-time cancel on this firmware)', 2);
                     break;
                 default:
@@ -2105,9 +406,7 @@ io.sockets.on('connection', function (appSocket) {
                     break;
             }
         } else {
-            io.sockets.emit('connectStatus', 'closed');
-            io.sockets.emit('connectStatus', 'Connect');
-            writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+            disconnected();
         }
     });
     appSocket.on('setZero', function (data) {
@@ -2135,7 +434,7 @@ io.sockets.on('connection', function (appSocket) {
             appSocket.emit('error', err);
         }
     });
-    
+
     appSocket.on('feedOverride', function (data) {
         var err = feedOv(data);
         if (err) {
@@ -2169,59 +468,13 @@ io.sockets.on('connection', function (appSocket) {
     appSocket.on('clearAlarm', function (data) { // Clear Alarm
         clearAlarm(data);
     });
-    
+
     appSocket.on('resetMachine', function () {
         resetMachine();
     });
 
-    appSocket.on('closePort', function (data) { // Close machine port and dump queue
-        if (isConnected) {
-            switch (connectionType) {
-            case 'usb':
-                writeLog(chalk.yellow('WARN: ') + chalk.blue('Closing Port ' + port.path), 1);
-                io.sockets.emit("connectStatus", 'closing:' + port.path);
-                //machineSend(String.fromCharCode(0x18)); // ctrl-x
-                gcodeQueue.length = 0; // dump the queue
-                grblBufferSize.length = 0; // dump bufferSizes
-                tinygBufferSize = TINYG_RX_BUFFER_SIZE; // reset tinygBufferSize
-                reprapBufferSize = REPRAP_RX_BUFFER_SIZE; // reset reprapBufferSize
-                reprapWaitForPos = false;
-                clearInterval(queueCounter);
-                clearInterval(statusLoop);
-                port.close();
-                break;
-            case 'telnet':
-                writeLog(chalk.yellow('WARN: ') + chalk.blue('Closing Telnet @ ' + connectedIp), 1);
-                io.sockets.emit("connectStatus", 'closing:' + connectedIp);
-                //machineSend(String.fromCharCode(0x18)); // ctrl-x
-                gcodeQueue.length = 0; // dump the queue
-                grblBufferSize.length = 0; // dump bufferSizes
-                tinygBufferSize = TINYG_RX_BUFFER_SIZE; // reset tinygBufferSize
-                reprapBufferSize = REPRAP_RX_BUFFER_SIZE; // reset reprapBufferSize
-                reprapWaitForPos = false;
-                clearInterval(queueCounter);
-                clearInterval(statusLoop);
-                telnetSocket.destroy();
-                break;
-            case 'esp8266':
-                writeLog(chalk.yellow('WARN: ') + chalk.blue('Closing ESP @ ' + connectedIp), 1);
-                io.sockets.emit("connectStatus", 'closing:' + connectedIp);
-                //machineSend(String.fromCharCode(0x18)); // ctrl-x
-                gcodeQueue.length = 0; // dump the queue
-                grblBufferSize.length = 0; // dump bufferSizes
-                tinygBufferSize = TINYG_RX_BUFFER_SIZE; // reset tinygBufferSize
-                reprapBufferSize = REPRAP_RX_BUFFER_SIZE; // reset reprapBufferSize
-                reprapWaitForPos = false;
-                clearInterval(queueCounter);
-                clearInterval(statusLoop);
-                espSocket.close();
-                break;
-            }
-        } else {
-            io.sockets.emit("connectStatus", 'closed');
-            io.sockets.emit('connectStatus', 'Connect');
-            writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
-        }
+    appSocket.on('closePort', function () { // Close machine port and dump queue
+        connection.close();
     });
 
     appSocket.on('disconnect', function (data) { // App disconnected
@@ -2229,27 +482,27 @@ io.sockets.on('connection', function (appSocket) {
         data = data.replace('transport','connection')
         let id = connections.indexOf(appSocket);
         writeLog(chalk.yellow('App disconnected! (id=' + id + ', reason: ' + data + ')'), 1);
-        connections.splice(id, 1);
+        if (id >= 0) connections.splice(id, 1);
+        if (!connections.length) connection.unwatch();
     });
 
-        
     appSocket.on('sd.list', function () {  // List SD content
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.list'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('ls/n');
+                queue.request('ls\n');
                 writeLog('Sent: ls', 2);
                 break;
             case 'repetier':
                 break;
             case 'marlin':
             case 'marlinkimbra':
-                machineSend('M20/n');
+                queue.request('M20\n');
                 writeLog('Sent: M20', 2);
                 break;
             case 'reprapfirmware':
-                machineSend('M20 S2/n');
+                queue.request('M20 S2\n');
                 writeLog('Sent: M20 S2', 2);
                 break;
             }
@@ -2257,11 +510,11 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('sd.cd', function (data) {  // Change directory
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.cd'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('cd ' + data + '/n');
+                queue.request('cd ' + data + '\n');
                 writeLog('Sent: cd', 2);
                 break;
             case 'repetier':
@@ -2269,18 +522,18 @@ io.sockets.on('connection', function (appSocket) {
             case 'marlin':
             case 'marlinkimbra':
             case 'reprapfirmware':
-                sdFolder = data;    // not finished!
+                // Changing the SD folder is not finished for these firmwares.
                 break;
             }
         }
     });
 
     appSocket.on('sd.rm', function (data) {  // Delete file
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.rm'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('rm ' + data + '/n');
+                queue.request('rm ' + data + '\n');
                 writeLog('Sent: rm', 2);
                 break;
             case 'repetier':
@@ -2288,7 +541,7 @@ io.sockets.on('connection', function (appSocket) {
             case 'marlin':
             case 'marlinkimbra':
             case 'reprapfirmware':
-                machineSend('M30 ' + data + '/n');
+                queue.request('M30 ' + data + '\n');
                 writeLog('Sent: rm', 2);
                 break;
             }
@@ -2296,11 +549,11 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('sd.mv', function (data) {  // Rename/move file
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.mv'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('mv ' + data.file + ' ' + data.newfile + '/n');
+                queue.request('mv ' + data.file + ' ' + data.newfile + '\n');
                 writeLog('Sent: mv', 2);
                 break;
             case 'repetier':
@@ -2314,11 +567,11 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('sd.play', function (data) {  // Play file
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.play'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('play ' + data + '/n');
+                queue.request('play ' + data + '\n');
                 writeLog('Sent: play', 2);
                 break;
             case 'repetier':
@@ -2326,9 +579,9 @@ io.sockets.on('connection', function (appSocket) {
             case 'marlin':
             case 'marlinkimbra':
             case 'reprapfirmware':
-                machineSend('M23 ' + data + '/n');
+                queue.request('M23 ' + data + '\n');
                 writeLog('Sent: M23', 2);
-                machineSend('M24/n');
+                queue.request('M24\n');
                 writeLog('Sent: M24', 2);
                 break;
             }
@@ -2336,11 +589,11 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('sd.pause', function () {  // Abort SD print
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.abort'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('suspend/n');
+                queue.request('suspend\n');
                 writeLog('Sent: suspend', 2);
                 break;
             case 'repetier':
@@ -2348,7 +601,7 @@ io.sockets.on('connection', function (appSocket) {
             case 'marlin':
             case 'marlinkimbra':
             case 'reprapfirmware':
-                machineSend('M25/n');
+                queue.request('M25\n');
                 writeLog('Sent: M25', 2);
                 break;
             }
@@ -2356,11 +609,11 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('sd.resume', function () {  // Resume SD print
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.resume'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('resume/n');
+                queue.request('resume\n');
                 writeLog('Sent: resume', 2);
                 break;
             case 'repetier':
@@ -2368,7 +621,7 @@ io.sockets.on('connection', function (appSocket) {
             case 'marlin':
             case 'marlinkimbra':
             case 'reprapfirmware':
-                machineSend('M24/n');
+                queue.request('M24\n');
                 writeLog('Sent: M24', 2);
                 break;
             }
@@ -2376,17 +629,17 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('sd.abort', function () {  // Abort SD print
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.abort'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('abort/n');
+                queue.request('abort\n');
                 writeLog('Sent: abort', 2);
                 break;
             case 'marlin':
             case 'marlinkimbra':
             case 'reprapfirmware':
-                machineSend('M112/n');
+                queue.request('M112\n');
                 writeLog('Sent: M112', 2);
                 break;
             case 'repetier':
@@ -2396,20 +649,20 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('sd.upload', function (data) {  // Upload file to SD
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.upload'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('upload ' + data.filename + '' + data.gcode + '/n');
+                queue.request('upload ' + data.filename + '' + data.gcode + '\n');
                 writeLog('Sent: upload', 2);
                 break;
             case 'marlin':
             case 'marlinkimbra':
             case 'reprapfirmware':
-                machineSend('M28 ' + data.filename + '/n');
+                queue.request('M28 ' + data.filename + '\n');
                 writeLog('Sent: M28 ' + data.filename, 2);
-                machineSend(data.gcode + '/n');
-                machineSend('M29 ' + data.filename + '/n');
+                queue.request(data.gcode + '\n');
+                queue.request('M29 ' + data.filename + '\n');
                 writeLog('Sent: M29 ' + data.filename, 2);
                 break;
             case 'repetier':
@@ -2419,17 +672,17 @@ io.sockets.on('connection', function (appSocket) {
     });
 
     appSocket.on('sd.progress', function (data) {  // Get SD print progress
-        if (isConnected) {
+        if (connection.connected) {
             writeLog(chalk.red('sd.progress'), 1);
             switch (firmware) {
             case 'smoothie':
-                machineSend('progress/n');
+                queue.request('progress\n');
                 writeLog('Sent: progress', 2);
                 break;
             case 'marlin':
             case 'marlinkimbra':
             case 'reprapfirmware':
-                machineSend('M27/n');
+                queue.request('M27\n');
                 writeLog('Sent: M27', 2);
                 break;
             case 'repetier':
@@ -2438,124 +691,20 @@ io.sockets.on('connection', function (appSocket) {
         }
     });
 
-}); 
+});
 
 // End appSocket
 
 
-function runJob(data) {
-    writeLog('Run Job (' + data.length + ')', 1);
-    if (isConnected) {
-        if (data) {
-            runningJob = data;
-            //jobRequestIP = appSocket.request.connection.remoteAddress;
-            data = data.split('\n');
-            for (var i = 0; i < data.length; i++) {
-                var line = data[i].split(';'); // Remove everything after ; = comment
-                var tosend = line[0].trim();
-                if (tosend.length > 0) {
-                    if (optimizeGcode) {
-                        var newMode;
-                        if (tosend.indexOf('G0') === 0) {
-                            tosend = tosend.replace(/\s+/g, '');
-                            newMode = 'G0';
-                        } else if (tosend.indexOf('G1') === 0) {
-                            tosend = tosend.replace(/\s+/g, '');
-                            newMode = 'G1';
-                        } else if (tosend.indexOf('G2') === 0) {
-                            tosend = tosend.replace(/\s+/g, '');
-                            newMode = 'G2';
-                        } else if (tosend.indexOf('G3') === 0) {
-                            tosend = tosend.replace(/\s+/g, '');
-                            newMode = 'G3';
-                        } else if (tosend.indexOf('X') === 0) {
-                            tosend = tosend.replace(/\s+/g, '');
-                        } else if (tosend.indexOf('Y') === 0) {
-                            tosend = tosend.replace(/\s+/g, '');
-                        } else if (tosend.indexOf('Z') === 0) {
-                            tosend = tosend.replace(/\s+/g, '');
-                        } else if (tosend.indexOf('A') === 0) {
-                            tosend = tosend.replace(/\s+/g, '');
-                        }
-                        if (newMode) {
-                            if (newMode === lastMode) {
-                                tosend.substr(2);
-                            } else {
-                                lastMode = newMode;
-                            }
-                        }
-                    }
-                    //console.log(line);
-                    addQ(tosend);
-                }
-            }
-            if (i > 0) {
-                startTime = new Date(Date.now());
-                // Start interval for qCount messages to socket clients
-                queueCounter = setInterval(function () {
-                    io.sockets.emit('qCount', gcodeQueue.length - queuePointer);
-                }, 500);
-                io.sockets.emit('runStatus', 'running');
-
-                //NAB - Added to support action to run before job starts
-                doJobAction(config.jobOnStart);
-
-                send1Q();
-            }
-        }
-    } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
-    }
+function disconnected() {
+    io.sockets.emit('connectStatus', 'closed');
+    io.sockets.emit('connectStatus', 'Connect');
+    writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
 }
 
-function runMacro(data) {
-    writeLog(chalk.red('Run Macro (' + data + ')'), 1);
-    if (isConnected) {
-        if (macro[data]) {
-            data = macro[data].split('\n');
-            for (var i = 0; i < data.length; i++) {
-                var line = data[i].split(';'); // Remove everything after ; = comment
-                var tosend = line[0].trim();
-                if (tosend.length > 0) {
-                    addQ(tosend);
-                }
-            }
-            if (i > 0) {
-                //io.sockets.emit('runStatus', 'running');
-                send1Q();
-            }
-        }
-    } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
-    }
-}
-
-function runCommand(data) {
-    writeLog(chalk.red('Run Command (' + data.replace('\n', '|') + ')'), 1);
-    if (isConnected) {
-        if (data) {
-            data = data.split('\n');
-            for (var i = 0; i < data.length; i++) {
-                var line = data[i].split(';'); // Remove everything after ; = comment
-                var tosend = line[0].trim();
-                if (tosend.length > 0) {
-                    addQ(tosend);
-                }
-            }
-            if (i > 0) {
-                //io.sockets.emit('runStatus', 'running');
-                send1Q();
-            }
-        }
-    } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
-    }
+function runMacro(key) {
+    if (!connection.connected) return disconnected();
+    queue.enqueue(macro[key]);
 }
 
 function jog(data) {
@@ -2566,49 +715,49 @@ function jog(data) {
     if (data.feed){
         feed = parseInt(data.feed);
         if (feed) {
-            feed = 'F' + feed;   
+            feed = 'F' + feed;
         }
     }
     writeLog(chalk.red('Jog ' + data), 1);
-    if (isConnected) {
+    if (connection.connected) {
         if (dir && dist && feed) {
-            writeLog('Adding jog commands to queue. blocked=' + blocked + ', paused=' + paused + ', Q=' + gcodeQueue.length, 1);
+            writeLog('Adding jog commands to queue. blocked=' + queue.blocked + ', paused=' + queue.paused + ', Q=' + queue.length, 1);
             switch (firmware) {
             case 'grbl':
-                addQ('$J=G91' + dir + dist + feed);
-                send1Q();
+                queue.add('$J=G91' + dir + dist + feed);
+                queue.pump();
                 break;
             case 'smoothie':
-                addQ('G91');
-                addQ('G0' + feed + dir + dist);
-                addQ('G90');
-                send1Q();
+                queue.add('G91');
+                queue.add('G0' + feed + dir + dist);
+                queue.add('G90');
+                queue.pump();
                 break;
             case 'tinyg':
-                addQ('G91');
-                addQ('G0' + feed + dir + dist);
-                addQ('G90');
-                send1Q();
+                queue.add('G91');
+                queue.add('G0' + feed + dir + dist);
+                queue.add('G90');
+                queue.pump();
                 break;
             case 'repetier':
             case 'marlinkimbra':
-                addQ('G91');
-                addQ('G0 ' + feed + dir + dist);
-                addQ('G90');
-                send1Q();
+                queue.add('G91');
+                queue.add('G0 ' + feed + dir + dist);
+                queue.add('G90');
+                queue.pump();
                 break;
             case 'marlin':
-                addQ('G91');
-                addQ('G0 ' + feed +" "+ dir +" "+ dist);
-                addQ('G90');
-                send1Q();
+                queue.add('G91');
+                queue.add('G0 ' + feed +" "+ dir +" "+ dist);
+                queue.add('G90');
+                queue.pump();
                 break;
             case 'reprapfirmware':
-                addQ('M120');
-                addQ('G91');
-                addQ('G1 ' + dir + dist +" "+ feed);
-                addQ('M121');
-                send1Q();
+                queue.add('M120');
+                queue.add('G91');
+                queue.add('G1 ' + dir + dist +" "+ feed);
+                queue.add('M121');
+                queue.pump();
                 break;
             default:
                 writeLog(chalk.red('ERROR: ') + chalk.blue('Unknown firmware!'), 1);
@@ -2618,59 +767,57 @@ function jog(data) {
             writeLog(chalk.red('ERROR: ') + chalk.blue('Invalid params!'), 1);
         }
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function jogTo(data) {     // data = {x:xVal, y:yVal, z:zVal, mode:0(absolute)|1(relative), feed:fVal}
     writeLog(chalk.red('JogTo ' + JSON.stringify(data)), 1);
-    if (isConnected) {
+    if (connection.connected) {
         if (data.x !== undefined || data.y !== undefined || data.z !== undefined) {
             var xVal = (data.x !== undefined ? 'X' + parseFloat(data.x) : '');
             var yVal = (data.y !== undefined ? 'Y' + parseFloat(data.y) : '');
             var zVal = (data.z !== undefined ? 'Z' + parseFloat(data.z) : '');
             var mode = ((data.mode == 0) ? 0 : 1);
             var feed = (data.feed !== undefined ? 'F' + parseInt(data.feed) : '');
-            writeLog('Adding jog commands to queue. blocked=' + blocked + ', paused=' + paused + ', Q=' + gcodeQueue.length);
+            writeLog('Adding jog commands to queue. blocked=' + queue.blocked + ', paused=' + queue.paused + ', Q=' + queue.length);
             switch (firmware) {
             case 'grbl':
-                addQ('$J=G9' + mode + xVal + yVal + zVal + feed);
-                send1Q();
+                queue.add('$J=G9' + mode + xVal + yVal + zVal + feed);
+                queue.pump();
                 break;
             case 'smoothie':
-                addQ('G9' + mode);
-                addQ('G0' + feed + xVal + yVal + zVal);
-                addQ('G90');
-                send1Q();
+                queue.add('G9' + mode);
+                queue.add('G0' + feed + xVal + yVal + zVal);
+                queue.add('G90');
+                queue.pump();
                 break;
             case 'tinyg':
-                addQ('G9' + mode);
-                addQ('G0' + feed + xVal + yVal + zVal);
-                addQ('G90');
-                send1Q();
+                queue.add('G9' + mode);
+                queue.add('G0' + feed + xVal + yVal + zVal);
+                queue.add('G90');
+                queue.pump();
                 break;
             case 'repetier':
             case 'marlinkimbra':
-                addQ('G9' + mode);
-                addQ('G0' + feed + xVal + yVal + zVal);
-                addQ('G90');
-                send1Q();
+                queue.add('G9' + mode);
+                queue.add('G0' + feed + xVal + yVal + zVal);
+                queue.add('G90');
+                queue.pump();
                 break;
             case 'marlin':
-                addQ('G9' + mode);
-                addQ('G0 ' + feed +" "+ xVal +" "+ yVal +" "+ zVal);
-                addQ('G90');
-                send1Q();
+                queue.add('G9' + mode);
+                queue.add('G0 ' + feed +" "+ xVal +" "+ yVal +" "+ zVal);
+                queue.add('G90');
+                queue.pump();
                 break;
             case 'reprapfirmware':
-                addQ('M120');
-                addQ('G9' + mode);
-                addQ('G1 ' + feed +" "+ xVal +" "+ yVal +" "+ zVal);
-                addQ('G90');
-                addQ('M121');
-                send1Q();
+                queue.add('M120');
+                queue.add('G9' + mode);
+                queue.add('G1 ' + feed +" "+ xVal +" "+ yVal +" "+ zVal);
+                queue.add('G90');
+                queue.add('M121');
+                queue.pump();
                 break;
             default:
                 writeLog(chalk.red('ERROR: ') + chalk.blue('Unknown firmware!'), 1);
@@ -2681,143 +828,134 @@ function jogTo(data) {     // data = {x:xVal, y:yVal, z:zVal, mode:0(absolute)|1
             io.sockets.emit('data', 'Invalid jogTo() params!');
         }
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function setZero(data) {
     writeLog(chalk.red('setZero(' + data + ')'), 1);
-    if (isConnected) {
+    if (connection.connected) {
         switch (data) {
         case 'x':
             if (firmware == "marlin" || firmware == "reprapfirmware")
-                addQ('G92 X0');
+                queue.add('G92 X0');
             else
-                addQ('G10 L20 P0 X0');
+                queue.add('G10 L20 P0 X0');
             break;
         case 'y':
             if (firmware == "marlin" || firmware == "reprapfirmware")
-                addQ('G92 Y0');
+                queue.add('G92 Y0');
             else
-                addQ('G10 L20 P0 Y0');
+                queue.add('G10 L20 P0 Y0');
             break;
         case 'z':
             if (firmware == "marlin" || firmware == "reprapfirmware")
-                addQ('G92 Z0');
+                queue.add('G92 Z0');
             else
-                addQ('G10 L20 P0 Z0');
+                queue.add('G10 L20 P0 Z0');
             break;
         case 'a':
             if (firmware == "marlin" || firmware == "reprapfirmware")
-                addQ('G92 E0');
+                queue.add('G92 E0');
             else
-                addQ('G10 L20 P0 A0');
+                queue.add('G10 L20 P0 A0');
             break;
         case 'all':
             switch (firmware) {
             case 'repetier':
-                addQ('G92');
+                queue.add('G92');
                 break;
             case 'marlinkimbra':
             case 'marlin':
             case 'reprapfirmware':
-                addQ('G92 X0 Y0 Z0');
+                queue.add('G92 X0 Y0 Z0');
                 break;
             default:
-                addQ('G10 L20 P0 X0 Y0 Z0');
+                queue.add('G10 L20 P0 X0 Y0 Z0');
                 break;
             }
             break;
         case 'xyza':
             if (firmware == "marlin" || firmware == "reprapfirmware")
-                addQ('G92 X0 Y0 Z0 E0');
+                queue.add('G92 X0 Y0 Z0 E0');
             else
-                addQ('G10 L20 P0 X0 Y0 Z0 A0');
+                queue.add('G10 L20 P0 X0 Y0 Z0 A0');
             break;
         }
-        send1Q();
+        queue.pump();
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function gotoZero(data) {
     writeLog(chalk.red('gotoZero(' + data + ')'), 1);
-    if (isConnected) {
+    if (connection.connected) {
         switch (data) {
         case 'x':
-            addQ('G0 X0');
+            queue.add('G0 X0');
             break;
         case 'y':
-            addQ('G0 Y0');
+            queue.add('G0 Y0');
             break;
         case 'z':
-            addQ('G0 Z0');
+            queue.add('G0 Z0');
             break;
         case 'a':
-            addQ('G0 A0');
+            queue.add('G0 A0');
             break;
         case 'all':
-            addQ('G0 X0 Y0 Z0');
+            queue.add('G0 X0 Y0 Z0');
             break;
         case 'xyza':
-            addQ('G0 X0 Y0 Z0 A0');
+            queue.add('G0 X0 Y0 Z0 A0');
             break;
         }
-        send1Q();
+        queue.pump();
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function setPosition(data) {
     writeLog(chalk.red('setPosition(' + JSON.stringify(data) + ')'), 1);
-    if (isConnected) {
+    if (connection.connected) {
         if (data.x !== undefined || data.y !== undefined || data.z !== undefined || data.a !== undefined) {
             var xVal = (data.x !== undefined ? 'X' + parseFloat(data.x) + ' ' : '');
             var yVal = (data.y !== undefined ? 'Y' + parseFloat(data.y) + ' ' : '');
             var zVal = (data.z !== undefined ? 'Z' + parseFloat(data.z) + ' ' : '');
             var aVal = (data.a !== undefined ? 'A' + parseFloat(data.a) + ' ' : '');
-            addQ('G10 L20 P0 ' + xVal + yVal + zVal + aVal);
-            send1Q();
+            queue.add('G10 L20 P0 ' + xVal + yVal + zVal + aVal);
+            queue.pump();
         } else {
             writeLog(chalk.yellow('WARN: ') + chalk.blue('setPosition() called with no valid axis values — ignoring'), 1);
         }
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function home(data) {
     writeLog(chalk.red('home(' + data + ')'), 1);
-    if (isConnected) {
+    if (connection.connected) {
         switch (data) {
         case 'x':
             switch (firmware) {
             case 'smoothie':
             case 'repetier':
             case 'marlinkimbra':
-                addQ('G28.2 X');
+                queue.add('G28.2 X');
                 break;
             case 'tinyg':
-                addQ('G28.2 X0');
+                queue.add('G28.2 X0');
                 break;
             case 'marlin':
             case 'reprapfirmware':
-                addQ('G28 X');
+                queue.add('G28 X');
                 break;
             default:
                 //not supported
-                appSocket.emit('error', 'Command not supported by firmware!');
-                break;
+                return 'Command not supported by firmware!';
             }
             break;
         case 'y':
@@ -2825,19 +963,18 @@ function home(data) {
             case 'smoothie':
             case 'repetier':
             case 'marlinkimbra':
-                addQ('G28.2 Y');
+                queue.add('G28.2 Y');
                 break;
             case 'marlin':
             case 'reprapfirmware':
-                addQ('G28 Y');
+                queue.add('G28 Y');
                 break;
             case 'tinyg':
-                addQ('G28.2 Y0');
+                queue.add('G28.2 Y0');
                 break;
             default:
                 //not supported
-                appSocket.emit('error', 'Command not supported by firmware!');
-                break;
+                return 'Command not supported by firmware!';
             }
             break;
         case 'z':
@@ -2845,19 +982,18 @@ function home(data) {
             case 'smoothie':
             case 'repetier':
             case 'marlinkimbra':
-                addQ('G28.2 Z');
+                queue.add('G28.2 Z');
                 break;
             case 'marlin':
             case 'reprapfirmware':
-                addQ('G28 Z');
+                queue.add('G28 Z');
                 break;
             case 'tinyg':
-                addQ('G28.2 Z0');
+                queue.add('G28.2 Z0');
                 break;
             default:
                 //not supported
-                appSocket.emit('error', 'Command not supported by firmware!');
-                break;
+                return 'Command not supported by firmware!';
             }
             break;
         case 'a':
@@ -2865,119 +1001,111 @@ function home(data) {
             case 'smoothie':
             case 'repetier':
             case 'marlinkimbra':
-                addQ('G28.2 E1');
+                queue.add('G28.2 E1');
                 break;
             case 'marlin':
-                addQ('G28 E1'); // ????
+                queue.add('G28 E1'); // ????
                 break;
             case 'tinyg':
-                addQ('G28.2 A0');
+                queue.add('G28.2 A0');
                 break;
             default:
                 //not supported
-                appSocket.emit('error', 'Command not supported by firmware!');
-                break;
+                return 'Command not supported by firmware!';
             }
             break;
         case 'all': // XYZ only!!
             switch (firmware) {
             case 'grbl':
-                addQ('$H');
+                queue.add('$H');
                 break;
             case 'smoothie':
             case 'repetier':
             case 'marlinkimbra':
-                addQ('G28.2 X Y Z');
+                queue.add('G28.2 X Y Z');
                 break;
             case 'marlin':
             case 'reprapfirmware':
-                addQ('G28 X Y Z');
+                queue.add('G28 X Y Z');
                 break;
             case 'tinyg':
-                addQ('G28.2 X0 Y0 Z0');
+                queue.add('G28.2 X0 Y0 Z0');
                 break;
             default:
                 //not supported
-                appSocket.emit('error', 'Command not supported by firmware!');
-                break;
+                return 'Command not supported by firmware!';
             }
             break;
         case 'xyza':
             switch (firmware) {
             case 'grbl':
-                addQ('$H');
+                queue.add('$H');
                 break;
             case 'smoothie':
             case 'repetier':
             case 'marlinkimbra':
-                addQ('G28.2 X Y Z E');
+                queue.add('G28.2 X Y Z E');
                 break;
             case 'marlin':
             case 'reprapfirmware':
-                addQ('G28 X Y Z E');
+                queue.add('G28 X Y Z E');
                 break;
             case 'tinyg':
-                addQ('G28.2 X0 Y0 Z0 A0');
+                queue.add('G28.2 X0 Y0 Z0 A0');
                 break;
             default:
                 //not supported
-                appSocket.emit('error', 'Command not supported by firmware!');
-                break;
+                return 'Command not supported by firmware!';
             }
             break;
         }
-        send1Q();
+        queue.pump();
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function probe(data) {
     writeLog(chalk.red('probe(' + JSON.stringify(data) + ')'), 1);
-    if (isConnected) {
+    if (connection.connected) {
         switch (firmware) {
         case 'smoothie':
             switch (data.direction) {
             case 'z':
-                addQ('G30 Z' + data.probeOffset);
+                queue.add('G30 Z' + data.probeOffset);
                 break;
             default:
-                addQ('G38.2 ' + data.direction);
+                queue.add('G38.2 ' + data.direction);
                 break;
             }
             break;
         case 'grbl':
-            addQ('G38.2 ' + data.direction + '-5 F1');
-            addQ('G92 ' + data.direction + ' ' + data.probeOffset);
+            queue.add('G38.2 ' + data.direction + '-5 F1');
+            queue.add('G92 ' + data.direction + ' ' + data.probeOffset);
             break;
         case 'repetier':
         case 'marlinkimbra':
-            addQ('G38.2 ' + data.direction + '-5 F1');
+            queue.add('G38.2 ' + data.direction + '-5 F1');
             break;
         case 'reprapfirmware':
             switch (data.direction) {
             case 'z':
-                addQ('G30');
+                queue.add('G30');
                 break;
             }
             break;
         default:
             //not supported
-            appSocket.emit('error', 'Command not supported by firmware!');
-            break;
+            return 'Command not supported by firmware!';
         }
-        send1Q();
+        queue.pump();
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function feedOv(data) {
-    if (isConnected) {
+    if (connection.connected) {
         switch (firmware) {
         case 'grbl':
             var code;
@@ -3023,11 +1151,11 @@ function feedOv(data) {
                 }
             }
             //jumpQ('M220S' + feedOverride);
-            machineSend('M220S' + feedOverride + '\n');
+            queue.request('M220S' + feedOverride + '\n');
             writeLog('Sent: M220S' + feedOverride, 2);
             io.sockets.emit('feedOverride', feedOverride);
             writeLog(chalk.red('Feed Override ' + feedOverride.toString() + '% (=' + feedOverride + ')'), 1);
-            //send1Q();
+            //queue.pump();
             break;
         case 'tinyg':
             break;
@@ -3042,22 +1170,19 @@ function feedOv(data) {
                     feedOverride += data;
                 }
             }
-            machineSend('M220 S' + feedOverride + '\n');
-            reprapBufferSize--;
+            queue.request('M220 S' + feedOverride + '\n');
             writeLog('Sent: M220 S' + feedOverride, 2);
             io.sockets.emit('feedOverride', feedOverride);
             writeLog(chalk.red('Feed Override ' + feedOverride.toString() + '%'), 1);
             break;
         }
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function spindleOv(data) {
-    if (isConnected) {
+    if (connection.connected) {
         switch (firmware) {
         case 'grbl':
             var code;
@@ -3102,11 +1227,11 @@ function spindleOv(data) {
                 }
             }
             //jumpQ('M221S' + spindleOverride);
-            machineSend('M221S' + spindleOverride + '\n');
+            queue.request('M221S' + spindleOverride + '\n');
             writeLog('Sent: M221S' + spindleOverride, 2);
             io.sockets.emit('spindleOverride', spindleOverride);
             writeLog(chalk.red('Spindle (Laser) Override ' + spindleOverride.toString() + '%'), 1);
-            //send1Q();
+            //queue.pump();
             break;
         case 'tinyg':
             break;
@@ -3121,22 +1246,19 @@ function spindleOv(data) {
                     spindleOverride += data;
                 }
             }
-            machineSend('M221 S' + spindleOverride + '\n');
-            reprapBufferSize--;
+            queue.request('M221 S' + spindleOverride + '\n');
             writeLog('Sent: M221 S' + spindleOverride, 2);
             io.sockets.emit('spindleOverride', spindleOverride);
             writeLog(chalk.red('Spindle (Laser) Override ' + spindleOverride.toString() + '%'), 1);
             break;
         }
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function laserTest(data) { // Laser Test Fire
-    if (isConnected) {
+    if (connection.connected) {
         data = data.split(',');
         var power = parseFloat(data[0]);
         var duration = parseInt(data[1]);
@@ -3148,21 +1270,21 @@ function laserTest(data) { // Laser Test Fire
                 if (duration >= 0) {
                     switch (firmware) {
                     case 'grbl':
-                        addQ('G1F1');
-                        addQ('M3S' + parseInt(power * maxS / 100));
+                        queue.add('G1F1');
+                        queue.add('M3S' + parseInt(power * maxS / 100));
                         laserTestOn = true;
                         io.sockets.emit('laserTest', power);
                         if (duration > 0) {
-                            addQ('G4 P' + duration / 1000);
-                            addQ('M5S0');
+                            queue.add('G4 P' + duration / 1000);
+                            queue.add('M5S0');
                             laserTestOn = false;
                             //io.sockets.emit('laserTest', 0); //-> Grbl get the real state with status report
                         }
-                        send1Q();
+                        queue.pump();
                         break;
                     case 'smoothie':
-                        addQ('M3\n');
-                        addQ('fire ' + power + '\n');
+                        queue.add('M3\n');
+                        queue.add('fire ' + power + '\n');
                         laserTestOn = true;
                         io.sockets.emit('laserTest', power);
                         if (duration > 0) {
@@ -3170,81 +1292,81 @@ function laserTest(data) { // Laser Test Fire
                             if (fDate >= new Date('2017-01-02')) {
                                 divider = 1000;
                             }
-                            addQ('G4P' + duration / divider + '\n');
-                            addQ('fire off\n');
-                            addQ('M5');
-                            setTimeout(function () {
+                            queue.add('G4P' + duration / divider + '\n');
+                            queue.add('fire off\n');
+                            queue.add('M5');
+                            connection.later(function () {
                                 laserTestOn = false;
                                 io.sockets.emit('laserTest', 0);
                             }, duration );
                         }
-                        send1Q();
+                        queue.pump();
                         break;
                     case 'tinyg':
-                        addQ('G1F1');
-                        addQ('M3S' + parseInt(power * maxS / 100));
+                        queue.add('G1F1');
+                        queue.add('M3S' + parseInt(power * maxS / 100));
                         laserTestOn = true;
                         io.sockets.emit('laserTest', power);
                         if (duration > 0) {
-                            addQ('G4 P' + duration / 1000);
-                            addQ('M5S0');
+                            queue.add('G4 P' + duration / 1000);
+                            queue.add('M5S0');
                             laserTestOn = false;
-                            setTimeout(function () {
+                            connection.later(function () {
                                 laserTestOn = false;
                                 io.sockets.emit('laserTest', 0);
                             }, duration );
                         }
-                        send1Q();
+                        queue.pump();
                         break;
                     case 'repetier':
                     case 'marlinkimbra':
-                        addQ('G1F1');
-                        addQ('M3 S' + parseInt(power * maxS / 100));
-                        addQ('M4');
+                        queue.add('G1F1');
+                        queue.add('M3 S' + parseInt(power * maxS / 100));
+                        queue.add('M4');
                         laserTestOn = true;
                         io.sockets.emit('laserTest', power);
                         if (duration > 0) {
-                            addQ('G4 P' + duration);
-                            addQ('M5');
+                            queue.add('G4 P' + duration);
+                            queue.add('M5');
                             laserTestOn = false;
-                            setTimeout(function () {
+                            connection.later(function () {
                                 laserTestOn = false;
                                 io.sockets.emit('laserTest', 0);
                             }, duration );
                         }
-                        send1Q();
+                        queue.pump();
                         break;
                     case 'marlin':
-                        addQ('G1 F1');
-                        addQ('M106 S' + parseInt(power * maxS / 100));
+                        queue.add('G1 F1');
+                        queue.add('M106 S' + parseInt(power * maxS / 100));
                         laserTestOn = true;
                         io.sockets.emit('laserTest', power);
                         if (duration > 0) {
-                            addQ('G4 P' + duration);
-                            addQ('M107');
+                            queue.add('G4 P' + duration);
+                            queue.add('M107');
                             laserTestOn = false;
-                            setTimeout(function () {
+                            connection.later(function () {
                                 laserTestOn = false;
                                 io.sockets.emit('laserTest', 0);
                             }, duration);
                         }
-                        send1Q();
+                        queue.pump();
                         break;
                     case 'reprapfirmware':
-                        addQ('G1 F1');
-                        addQ('M106 S' + parseInt(power * maxS / 100));
+                        queue.add('G1 F1');
+                        queue.add('M106 S' + parseInt(power * maxS / 100));
                         laserTestOn = true;
                         io.sockets.emit('laserTest', power);
                         if (duration > 0) {
-                            addQ('G4 P' + duration);
-                            addQ('M106 S0');
+                            queue.add('G4 P' + duration);
+                            queue.add('M106 S0');
                             laserTestOn = false;
-                            setTimeout(function () {
+                            connection.later(function () {
                                 laserTestOn = false;
                                 io.sockets.emit('laserTest', 0);
                             }, duration);
                         }
-                        send1Q();
+                        queue.pump();
                         break;
                     }
                 }
@@ -3252,30 +1374,30 @@ function laserTest(data) { // Laser Test Fire
                 writeLog('laserTest: ' + 'Power off', 1);
                 switch (firmware) {
                 case 'grbl':
-                    addQ('M5S0');
-                    send1Q();
+                    queue.add('M5S0');
+                    queue.pump();
                     break;
                 case 'smoothie':
-                    addQ('fire off\n');
-                    addQ('M5\n');
-                    send1Q();
+                    queue.add('fire off\n');
+                    queue.add('M5\n');
+                    queue.pump();
                     break;
                 case 'tinyg':
-                    addQ('M5S0');
-                    send1Q();
+                    queue.add('M5S0');
+                    queue.pump();
                     break;
                 case 'repetier':
                 case 'marlinkimbra':
-                    addQ('M5');
-                    send1Q();
+                    queue.add('M5');
+                    queue.pump();
                     break;
                 case 'marlin':
-                    addQ('M107');
-                    send1Q();
+                    queue.add('M107');
+                    queue.pump();
                     break;
                 case 'reprapfirmware':
-                    addQ('M106 S0');
-                    send1Q();
+                    queue.add('M106 S0');
+                    queue.pump();
                     break;
                 }
                 laserTestOn = false;
@@ -3283,15 +1405,13 @@ function laserTest(data) { // Laser Test Fire
             }
         }
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function pauseMachine() {
-    if (isConnected) {
-        paused = true;
+    if (connection.connected) {
+        queue.paused = true;
         writeLog(chalk.red('PAUSE'), 1);
         switch (firmware) {
         case 'grbl':
@@ -3324,14 +1444,12 @@ function pauseMachine() {
         }
         io.sockets.emit('runStatus', 'paused');
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function resumeMachine() {
-    if (isConnected) {
+    if (connection.connected) {
         writeLog(chalk.red('UNPAUSE'), 1);
         //io.sockets.emit('connectStatus', 'unpaused:' + port.path);
         switch (firmware) {
@@ -3358,19 +1476,17 @@ function resumeMachine() {
             writeLog('Sent: M24', 2);
             break;
         }
-        paused = false;
-        send1Q(); // restart queue
+        queue.paused = false;
+        queue.pump(); // restart queue
         io.sockets.emit('runStatus', 'resumed');
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function stopMachine() {
-    if (isConnected) {
-        paused = true;
+    if (connection.connected) {
+        queue.paused = true;
         writeLog(chalk.red('STOP'), 1);
         switch (firmware) {
         case 'grbl':
@@ -3381,24 +1497,17 @@ function stopMachine() {
                 writeLog('Sent: Code(0x9E)', 2);
             }
             writeLog('Cleaning Queue', 1);
-            gcodeQueue.length = 0; // Dump the queue
-            grblBufferSize.length = 0; // Dump bufferSizes
-            queueLen = 0;
-            queuePointer = 0;
-            queuePos = 0;
-            startTime = null;
             machineSend(String.fromCharCode(0x18)); // ctrl-x
             writeLog('Sent: Code(0x18)', 2);
-            blocked = false;
-            paused = false;
+            queue.paused = false;
             break;
         case 'smoothie':
-            paused = true;
+            queue.paused = true;
             machineSend(String.fromCharCode(0x18)); // ctrl-x
             writeLog('Sent: Code(0x18)', 2);
             break;
         case 'tinyg':
-            paused = true;
+            queue.paused = true;
             machineSend('!'); // hold
             writeLog('Sent: !', 2);
             machineSend('%'); // dump TinyG queue
@@ -3408,41 +1517,26 @@ function stopMachine() {
         case 'marlinkimbra':
         case 'marlin':
         case 'reprapfirmware':
-            paused = true;
-            machineSend('M112/n'); // abort
+            queue.paused = true;
+            machineSend('M112\n'); // abort
             writeLog('Sent: M112', 2);
             break;
         }
-        clearInterval(queueCounter);
+        queue.clear();
         io.sockets.emit('qCount', 0);
-        gcodeQueue.length = 0; // Dump the queue
-        grblBufferSize.length = 0; // Dump bufferSizes
-        tinygBufferSize = TINYG_RX_BUFFER_SIZE;  // reset tinygBufferSize
-        reprapBufferSize = REPRAP_RX_BUFFER_SIZE; // reset reprapBufferSize
-        reprapWaitForPos = false;
-        queueLen = 0;
-        queuePointer = 0;
-        queuePos = 0;
         laserTestOn = false;
-        startTime = null;
-        runningJob = null;
-        jobRequestIP = null;
-        blocked = false;
-        paused = false;
         io.sockets.emit('runStatus', 'stopped');
 
         //NAB - Added to support action to run after job aborts
         doJobAction(config.jobOnAbort);
 
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function clearAlarm(data) { // Clear Alarm
-    if (isConnected) {
+    if (connection.connected) {
         data = parseInt(data);
         writeLog('Clearing Queue: Method ' + data, 1);
         switch (data) {
@@ -3475,62 +1569,49 @@ function clearAlarm(data) { // Clear Alarm
             break;
         case 2:
             writeLog('Emptying Queue', 1);
-            gcodeQueue.length = 0; // Dump the queue
-            grblBufferSize.length = 0; // Dump bufferSizes
-            tinygBufferSize = TINYG_RX_BUFFER_SIZE;  // reset tinygBufferSize
-            reprapBufferSize = REPRAP_RX_BUFFER_SIZE; // reset reprapBufferSize
-            reprapWaitForPos = false;
-            queueLen = 0;
-            queuePointer = 0;
-            queuePos = 0;
-            startTime = null;
+            queue.clear();
             writeLog('Clearing Lockout', 1);
             switch (firmware) {
             case 'grbl':
                 machineSend('$X\n');
                 writeLog('Sent: $X', 2);
-                blocked = false;
-                paused = false;
+                queue.paused = false;
                 break;
             case 'smoothie':
                 machineSend('$X\n'); //M999
                 writeLog('Sent: $X', 2);
                 machineSend('~\n');
                 writeLog('Sent: ~', 2);
-                blocked = false;
-                paused = false;
+                queue.paused = false;
                 break;
             case 'tinyg':
                 machineSend('%'); // flush tinyg queue
                 writeLog('Sent: %', 2);
                 //machineSend('~'); // resume
                 //writeLog('Sent: ~', 2);
-                blocked = false;
-                paused = false;
+                queue.paused = false;
                 break;
             case 'repetier':
             case 'marlinkimbra':
             case 'marlin':
             case 'reprapfirmware':
-                machineSend('M112/n');
+                machineSend('M112\n');
                 writeLog('Sent: M112', 2);
-                blocked = false;
-                paused = false;
+                queue.paused = false;
                 break;
             }
             break;
         }
         io.sockets.emit('runStatus', 'stopped');
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
 
 function resetMachine() {
-    if (isConnected) {
+    if (connection.connected) {
         writeLog(chalk.red('Reset Machine'), 1);
+        queue.clear();
         switch (firmware) {
         case 'grbl':
             machineSend(String.fromCharCode(0x18)); // ctrl-x
@@ -3548,212 +1629,14 @@ function resetMachine() {
         case 'marlinkimbra':
         case 'marlin':
         case 'reprapfirmware':
-            machineSend('M112/n');
+            machineSend('M112\n');
             writeLog('Sent: M112', 2);
             break;
         }
     } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        writeLog(chalk.red('ERROR: ') + chalk.blue('Machine connection not open!'), 1);
+        disconnected();
     }
 }
-
-
-// Queue
-function addQ(gcode) {
-    gcodeQueue.push(gcode);
-    queueLen = gcodeQueue.length;
-}
-
-//function jumpQ(gcode) {
-//    gcodeQueue.unshift(gcode);
-//}
-
-function grblBufferSpace() {
-    var total = 0;
-    var len = grblBufferSize.length;
-    for (var i = 0; i < len; i++) {
-        total += grblBufferSize[i];
-    }
-    return GRBL_RX_BUFFER_SIZE - total;
-}
-
-
-function machineSend(gcode) {
-    writeLog(chalk.cyan('machineSend [' + connectionType + ']: ') + gcode.replace(/\n/g, '\\n'), 3);
-    try {
-        switch (connectionType) {
-        case 'usb':
-            port.write(gcode);
-            break;
-        case 'telnet':
-            telnetSocket.write(gcode);
-            break;
-        case 'esp8266':
-            espSocket.send(gcode, {binary: false});
-            break;
-        }
-    } catch (err) {
-        writeLog(chalk.red('ERROR: ') + chalk.yellow('machineSend [' + connectionType + '] write failed: ' + err.message), 1);
-    }
-}
-
-function send1Q() {
-    var gcode;
-    var gcodeLen = 0;
-    var gcodeLine = '';
-    var spaceLeft = 0;
-    if (isConnected) {
-        switch (firmware) {
-        case 'grbl':
-            if (new_grbl_buffer) {
-                if (grblBufferSize.length === 0){
-                    spaceLeft = GRBL_RX_BUFFER_SIZE;
-                    while ((queueLen - queuePointer) > 0 && spaceLeft > 0 && !blocked && !paused) {
-                        gcodeLen = gcodeQueue[queuePointer].length;
-                        if (gcodeLen < spaceLeft) {
-                            // Add gcode to send buffer
-                            gcode = gcodeQueue[queuePointer];
-                            queuePointer++;
-                            grblBufferSize.push(gcodeLen + 1);
-                            gcodeLine += gcode + '\n';
-                            spaceLeft = GRBL_RX_BUFFER_SIZE - gcodeLine.length;
-                        } else {
-                            // Not enough space left in send buffer
-                            blocked = true;
-                        }
-                    }
-                    if (gcodeLine.length > 0) {
-                        // Send the buffer
-                        blocked = true;
-                        machineSend(gcodeLine);
-                        writeLog('Sent: ' + gcodeLine + ' Q: ' + (queueLen - queuePointer), 2);
-                    }
-                }
-            } else {
-                while ((queueLen - queuePointer) > 0 && !blocked && !paused) {
-                    spaceLeft = grblBufferSpace();
-                    gcodeLen = gcodeQueue[queuePointer].length;
-                    if (gcodeLen < spaceLeft) {
-                        gcode = gcodeQueue[queuePointer];
-                        queuePointer++;
-                        grblBufferSize.push(gcodeLen + 1);
-                        machineSend(gcode + '\n');
-                        writeLog('Sent: ' + gcode + ' Q: ' + (queueLen - queuePointer) + ' Bspace: ' + (spaceLeft - gcodeLen - 1), 2);
-                    } else {
-                        blocked = true;
-                    }
-                }
-            }
-            break;
-        case 'smoothie':
-            if (smoothie_buffer) {
-                spaceLeft = SMOOTHIE_RX_BUFFER_SIZE;
-                while ((queueLen - queuePointer) > 0 && spaceLeft > 5 && !blocked && !paused) {
-                    gcodeLen = gcodeQueue[queuePointer].length;
-                    if (gcodeLen < spaceLeft) {
-                        // Add gcode to send buffer
-                        gcodeLine += gcodeQueue[queuePointer];
-                        queuePointer++;
-                        spaceLeft -= gcodeLen;
-                    } else {
-                        // Not enough space left in send buffer
-                        blocked = true;
-                    }
-                }
-                if (gcodeLine.length > 0) {
-                    // Send the buffer
-                    blocked = true;
-                    machineSend(gcodeLine + '\n');
-                    writeLog('Sent: ' + gcodeLine + ' Q: ' + (queueLen - queuePointer), 2);
-                }
-            } else {
-                if ((gcodeQueue.length  - queuePointer) > 0 && !blocked && !paused) {
-                    gcode = gcodeQueue[queuePointer];
-                    queuePointer++;
-                    blocked = true;
-                    machineSend(gcode + '\n');
-                    writeLog('Sent: ' + gcode + ' Q: ' + gcodeQueue.length, 2);
-                }
-            }
-            break;
-        case 'tinyg':
-            while (tinygBufferSize > 0 && gcodeQueue.length > 0 && !blocked && !paused) {
-                gcode = gcodeQueue.shift();
-                machineSend(gcode + '\n');
-                tinygBufferSize--;
-                writeLog('Sent: ' + gcode + ' Q: ' + gcodeQueue.length, 2);
-            }
-            break;
-        case 'repetier':
-        case 'marlinkimbra':
-        case 'marlin':
-            while (reprapBufferSize > 0 && gcodeQueue.length > 0 && !blocked && !paused) {
-                gcode = gcodeQueue.shift();
-                machineSend(gcode + '\n');
-                reprapBufferSize--;
-                writeLog('Sent: ' + gcode + ' Q: ' + gcodeQueue.length, 2);
-            }
-            break;
-        case 'reprapfirmware':
-            while (reprapBufferSize > 0 && gcodeQueue.length > 0 && !blocked && !paused) {
-                gcode = gcodeQueue.shift();
-                machineSend(gcode + '\n');
-                reprapBufferSize--;
-                writeLog('Sent: ' + gcode + ' Q: ' + gcodeQueue.length, 2);
-            }
-            break;
-        }
-        var finishTime, elapsedTimeMS, elapsedTime, speed;
-        if (startTime && (queuePointer - queuePos) >= 500) {
-            queuePos = queuePointer;
-            finishTime = new Date(Date.now());
-            elapsedTimeMS = finishTime.getTime() - startTime.getTime();
-            elapsedTime = Math.round(elapsedTimeMS / 1000);
-            speed = (queuePointer / elapsedTime);
-            if (speed >= 100) speed = speed.toFixed(0);
-            else speed = speed.toPrecision(3);
-            let pct = ((queuePointer / queueLen) * 100).toFixed(1);
-            writeLog('Done: ' + queuePointer + ' of ' + queueLen + ' (' + pct + '%, ave. ' + speed + ' lines/s)', 1);
-        }
-        if (queuePointer >= gcodeQueue.length) {
-            clearInterval(queueCounter);
-            io.sockets.emit('qCount', 0);
-            if (startTime) {
-                finishTime = new Date(Date.now());
-                elapsedTimeMS = finishTime.getTime() - startTime.getTime();
-                elapsedTime = Math.round(elapsedTimeMS / 1000);
-                speed = (queuePointer / elapsedTime);
-                if (speed >= 100) speed = speed.toFixed(0);
-                else speed = speed.toPrecision(3);
-                writeLog("Job started at " + startTime.toString(), 1);
-                writeLog("Job finished at " + finishTime.toString(), 1);
-                writeLog("Elapsed time: " + elapsedTime + " seconds.", 1);
-                writeLog('Ave. Speed: ' + speed + ' lines/s', 1);
-            }
-            gcodeQueue.length = 0; // Dump the queue
-            grblBufferSize.length = 0; // Dump bufferSizes
-            tinygBufferSize = TINYG_RX_BUFFER_SIZE;  // reset tinygBufferSize
-            reprapBufferSize = REPRAP_RX_BUFFER_SIZE;  // reset reprapBufferSize
-            queueLen = 0;
-            queuePointer = 0;
-            queuePos = 0;
-            startTime = null;
-            runningJob = null;
-            jobRequestIP = null;
-            io.sockets.emit('runStatus', 'finished');
-
-			//NAB - Added to support action to run after job completes
-            doJobAction(config.jobOnFinish);
-        }
-    } else {
-        io.sockets.emit("connectStatus", 'closed');
-        io.sockets.emit('connectStatus', 'Connect');
-        send1QNotConnectedLog(chalk.red('ERROR: ') + chalk.blue('send1Q(): Machine connection not open!'), 1);
-    }
-}
-
 
 //==========================
 // MPG implementation start
@@ -3922,22 +1805,22 @@ function parseMPGPacket(data) {
                     case("rewind"):
                         io.sockets.emit('mpg', {key: 'rewind'});
                         break;
-                    
+
                     case("probez"):
                         io.sockets.emit('mpg', {key: 'probez'});
                         probe({direction: 'z', probeOffset: 0});
                         break;
-                        
+
                     case("spindle"):
                         io.sockets.emit('mpg', {key: 'spindle'});
                         laserTest({power: 1, duration: 0});
                         break;
-                        
+
                     case("safez"):
                         io.sockets.emit('mpg', {key: 'safez'});
                         writeLog(chalk.cyan('MPG: safez'), 1);
                         break;
-                        
+
                     case("stop"):
                         io.sockets.emit('mpg', {key: 'stop'});
                         stopMachine();
@@ -3981,7 +1864,7 @@ function parseMPGPacket(data) {
 
                     case("start_pause"):
                         io.sockets.emit('mpg', {key: 'start_pause'});
-                        if (paused) {
+                        if (queue?.paused) {
                             writeLog(chalk.cyan('MPG: sending resume (~)'), 1);
                             machineSend('~');
                         } else {
@@ -4000,10 +1883,10 @@ function parseMPGPacket(data) {
                             case "DIAL_OFF":
                                 break;
                             case "SPINDLE":
-                                spindleOv(0);                            
+                                spindleOv(0);
                                 break;
                             case "FEED":
-                                feedOv(0);                            
+                                feedOv(0);
                                 break;
                             default:
                                 setZero(dialSetting.toLowerCase());
@@ -4015,7 +1898,7 @@ function parseMPGPacket(data) {
                         io.sockets.emit('mpg', {key: 'arrow1'});
                         setZero('all');
                         break;
-                        
+
                     case("arrow2"): //Arrow2 is, at least for now go to zero on all axis
                         io.sockets.emit('mpg', {key: 'arrow2'});
                         gotoZero('all');
@@ -4045,19 +1928,19 @@ function parseMPGPacket(data) {
                         io.sockets.emit('mpg', {key: 'reset'});
                         resetMachine();
                         break;
-                        
+
                     case("macro1"):
                         io.sockets.emit('mpg', {key: 'macro1'});
                         writeLog(chalk.cyan('MPG: macro1'), 1);
                         runMacro(1);
                         break;
-                    
+
                     case("macro2"):
                         io.sockets.emit('mpg', {key: 'macro2'});
                         writeLog(chalk.cyan('MPG: macro2'), 1);
                         runMacro(2);
                         break;
-                        
+
                     case("macro3"):
                         io.sockets.emit('mpg', {key: 'macro3'});
                         writeLog(chalk.cyan('MPG: macro3'), 1);
@@ -4069,7 +1952,7 @@ function parseMPGPacket(data) {
                         writeLog(chalk.cyan('MPG: macro6'), 1);
                         runMacro(6);
                         break;
-                        
+
                     case("macro7"):
                         io.sockets.emit('mpg', {key: 'macro7'});
                         writeLog(chalk.cyan('MPG: macro7'), 1);
@@ -4206,13 +2089,13 @@ function writeMPG(data) {
     writeLog(JSON.stringify(part5), 3);
     var part6 = [6, data.step_mul, 0, 0, 0, 0, 0, 0]; //data.state
     writeLog(JSON.stringify(part6), 3);
-    
+
     if (mpgWrite) {
         mpgWrite.sendFeatureReport(part1);
-        mpgWrite.sendFeatureReport(part2);  
-        mpgWrite.sendFeatureReport(part3);  
-        mpgWrite.sendFeatureReport(part4);  
-        mpgWrite.sendFeatureReport(part5);  
+        mpgWrite.sendFeatureReport(part2);
+        mpgWrite.sendFeatureReport(part3);
+        mpgWrite.sendFeatureReport(part4);
+        mpgWrite.sendFeatureReport(part5);
         mpgWrite.sendFeatureReport(part6);
     }
 }
@@ -4276,5 +2159,5 @@ function doJobAction(action) {
 }
 
 if (require.main === module) {
-    exports.LWCommServer(config);
+    exports.LWCommServer(require('./config'));
 }
